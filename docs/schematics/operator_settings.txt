@@ -1,0 +1,94 @@
+Black Widow, Gravitar and Lunar Battle
+Operator settings and self-test
+=====================================
+
+Entering self-test
+------------------
+
+1. Open DIP Switches. Set Service to On and Diagnostic Step to Off.
+2. Select Reset to apply. Close the MiSTer menu.
+3. Press and release Aux Coin to advance one screen. You can also switch
+   Diagnostic Step on and back off. Release both before the next step.
+
+Switching Service on during attract mode can take a different path.
+Black Widow and Gravitar show the operator information screen. Lunar
+Battle goes directly to self-test. Use the reset procedure above to
+reach the input display in all three games.
+
+To leave, turn Service off. Black Widow lets the watchdog reset the CPU
+when leaving hardware diagnostics. If Gravitar or Lunar Battle is still
+blank after leaving a test started before the first picture, choose
+Reset to apply with Service off.
+
+Vector hardware tests
+---------------------
+
+While on the self-test input screen, choose a Vector Test in DIP
+Switches. Leave Service on and Diagnostic Step off. Close the menu,
+hold Start 2P and press Aux Coin. Release both buttons.
+
+    Menu selection       What the program does
+    1 WDDIS              Fills vector RAM without starting a drawing
+    2 HALT               Stops the vector generator
+    3 Long Vector        Draws long vectors
+    4 Jump+Long          Jumps to a long-vector program
+    5 Short Vector       Draws short vectors
+    6 JSRL/RTSL          Calls and returns from a vector subroutine
+    Blank 6, Blank 7     Repeat the HALT pattern
+
+A blank screen is expected for WDDIS, HALT and the two blank entries.
+
+How the program reads the switches
+----------------------------------
+
+SP-234 sheets 6A and 7A show the input decode and active-low switches.
+Arcade-BlackWidow.sv maps these signals to the board inputs in bwidow.vhd.
+The program inverts the byte at $7800 so a pressed switch reads as one.
+Mask $24 then selects bit 5 (Diagnostic Step) and bit 2 (Aux Coin).
+Either bit advances the same test sequence. A low bit 6 at $8800 means
+Start 2P is held. In that case the program uses bits 7..5 of $8000,
+also active low, to select the vector test.
+
+    Program              Check switches    Read test number    Test table
+    Black Widow              $ECF8              $EE22             $EEB0
+    Gravitar version 1       $ECE0              $E607             $E695
+    Gravitar version 2       $ECE7              $E60C             $E69A
+    Gravitar version 3       $ECF5              $E61A             $E6A8
+    Lunar Battle             $ED1D              $E64E             $E6AC
+
+Black Widow
+-----------
+
+For demonstration play, set Difficulty to Demo, Coinage to Free Play
+and Bonus Coins to None (0). Start a new game. The spider fires larger
+shots and survives grenade explosions.
+
+None (0), None (6) and None (7) all disable coin bonuses. Only the first
+clears all three bonus bits. At $97D9 the program checks those bits and
+the two coinage bits in the converted pricing byte. If any are set, Demo
+becomes Hard. Coin Left and Coin Right multipliers are outside this mask.
+
+Gravitar
+--------
+
+The Difficulty switch is D4 bit 4, read at $6008. All three versions
+display E when set and H when clear, as in Atari TM-206, Table 1-3.
+Compare the 6,000-point planet first. On Hard the ship accelerates
+downward faster and more bunker shots can be in flight.
+
+To enter demonstration play, turn Service on during attract mode. On
+the operator information screen, press Left, Right, Fire, Thrust and
+Shield together. Use independent controls that allow both directions
+at once. The program checks for all five inputs at $EDEE, $EDF5 or
+$EE03 in versions 1, 2 and 3. Turn Service off to exit.
+
+Black Widow and Gravitar also have operator commands that clear scores
+or times. Check the selected command before pressing Start 1P with Fire.
+
+Lunar Battle
+------------
+
+The prototype sets coinage, starting ships and the bonus interval in
+the program. The input screen still displays the two switch banks read
+at $EC72 and $EC7A. The DIP menu provides Service, Diagnostic Step and
+Vector Test for this game.

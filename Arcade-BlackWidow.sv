@@ -1,7 +1,9 @@
 //============================================================================
-//  Arcade: Black Widow
+//  Black Widow, Gravitar and Lunar Battle for MiSTer
 //
-//  Port to MiSTer
+//  Major rewrite by Videodr0me, 2026.
+//  Based on Jeroen Domburg's original Black Widow FPGA implementation
+//  and Alan Steremberg's 2020 MiSTer port.
 //
 //  This program is free software; you can redistribute it and/or modify it
 //  under the terms of the GNU General Public License as published by the Free
@@ -20,167 +22,17 @@
 
 module emu
 (
-	//Master input clock
-	input         CLK_50M,
-
-	//Async reset from top-level module.
-	//Can be used as initial reset.
-	input         RESET,
-
-	//Must be passed to hps_io module
-	inout  [48:0] HPS_BUS,
-
-	//Base video clock. Usually equals to CLK_SYS.
-	output        CLK_VIDEO,
-
-	//Multiple resolutions are supported using different CE_PIXEL rates.
-	//Must be based on CLK_VIDEO
-	output        CE_PIXEL,
-
-	//Video aspect ratio for HDMI. Most retro systems have ratio 4:3.
-	//if VIDEO_ARX[12] or VIDEO_ARY[12] is set then [11:0] contains scaled size instead of aspect ratio.
-	output [12:0] VIDEO_ARX,
-	output [12:0] VIDEO_ARY,
-
-	output  [7:0] VGA_R,
-	output  [7:0] VGA_G,
-	output  [7:0] VGA_B,
-	output        VGA_HS,
-	output        VGA_VS,
-	output        VGA_DE,    // = ~(VBlank | HBlank)
-	output        VGA_F1,
-	output [1:0]  VGA_SL,
-	output        VGA_SCALER, // Force VGA scaler
-	output        VGA_DISABLE, // analog out is off
-
-	input  [11:0] HDMI_WIDTH,
-	input  [11:0] HDMI_HEIGHT,
-	output        HDMI_FREEZE,
-
-`ifdef MISTER_FB
-	// Use framebuffer in DDRAM
-	// FB_FORMAT:
-	//    [2:0] : 011=8bpp(palette) 100=16bpp 101=24bpp 110=32bpp
-	//    [3]   : 0=16bits 565 1=16bits 1555
-	//    [4]   : 0=RGB  1=BGR (for 16/24/32 modes)
-	//
-	// FB_STRIDE either 0 (rounded to 256 bytes) or multiple of pixel size (in bytes)
-	output        FB_EN,
-	output  [4:0] FB_FORMAT,
-	output [11:0] FB_WIDTH,
-	output [11:0] FB_HEIGHT,
-	output [31:0] FB_BASE,
-	output [13:0] FB_STRIDE,
-	input         FB_VBL,
-	input         FB_LL,
-	output        FB_FORCE_BLANK,
-
-`ifdef MISTER_FB_PALETTE
-	// Palette control for 8bit modes.
-	// Ignored for other video modes.
-	output        FB_PAL_CLK,
-	output  [7:0] FB_PAL_ADDR,
-	output [23:0] FB_PAL_DOUT,
-	input  [23:0] FB_PAL_DIN,
-	output        FB_PAL_WR,
-`endif
-`endif
-
-	output        LED_USER,  // 1 - ON, 0 - OFF.
-
-	// b[1]: 0 - LED status is system status OR'd with b[0]
-	//       1 - LED status is controled solely by b[0]
-	// hint: supply 2'b00 to let the system control the LED.
-	output  [1:0] LED_POWER,
-	output  [1:0] LED_DISK,
-
-	// I/O board button press simulation (active high)
-	// b[1]: user button
-	// b[0]: osd button
-	output  [1:0] BUTTONS,
-
-	input         CLK_AUDIO, // 24.576 MHz
-	output [15:0] AUDIO_L,
-	output [15:0] AUDIO_R,
-	output        AUDIO_S,   // 1 - signed audio samples, 0 - unsigned
-	output  [1:0] AUDIO_MIX, // 0 - no mix, 1 - 25%, 2 - 50%, 3 - 100% (mono)
-
-	//ADC
-	inout   [3:0] ADC_BUS,
-
-	//SD-SPI
-	output        SD_SCK,
-	output        SD_MOSI,
-	input         SD_MISO,
-	output        SD_CS,
-	input         SD_CD,
-
-	//High latency DDR3 RAM interface
-	//Use for non-critical time purposes
-	output        DDRAM_CLK,
-	input         DDRAM_BUSY,
-	output  [7:0] DDRAM_BURSTCNT,
-	output [28:0] DDRAM_ADDR,
-	input  [63:0] DDRAM_DOUT,
-	input         DDRAM_DOUT_READY,
-	output        DDRAM_RD,
-	output [63:0] DDRAM_DIN,
-	output  [7:0] DDRAM_BE,
-	output        DDRAM_WE,
-
-	//SDRAM interface with lower latency
-	output        SDRAM_CLK,
-	output        SDRAM_CKE,
-	output [12:0] SDRAM_A,
-	output  [1:0] SDRAM_BA,
-	inout  [15:0] SDRAM_DQ,
-	output        SDRAM_DQML,
-	output        SDRAM_DQMH,
-	output        SDRAM_nCS,
-	output        SDRAM_nCAS,
-	output        SDRAM_nRAS,
-	output        SDRAM_nWE,
-
-`ifdef MISTER_DUAL_SDRAM
-	//Secondary SDRAM
-	//Set all output SDRAM_* signals to Z ASAP if SDRAM2_EN is 0
-	input         SDRAM2_EN,
-	output        SDRAM2_CLK,
-	output [12:0] SDRAM2_A,
-	output  [1:0] SDRAM2_BA,
-	inout  [15:0] SDRAM2_DQ,
-	output        SDRAM2_nCS,
-	output        SDRAM2_nCAS,
-	output        SDRAM2_nRAS,
-	output        SDRAM2_nWE,
-`endif
-
-	input         UART_CTS,
-	output        UART_RTS,
-	input         UART_RXD,
-	output        UART_TXD,
-	output        UART_DTR,
-	input         UART_DSR,
-
-	// Open-drain User port.
-	// 0 - D+/RX
-	// 1 - D-/TX
-	// 2..6 - USR2..USR6
-	// Set USER_OUT to 1 to read from USER_IN.
-	input   [6:0] USER_IN,
-	output  [6:0] USER_OUT,
-
-	input         OSD_STATUS
+	`include "sys/emu_ports.vh"
 );
 
-wire clk_6, clk_12, clk_50, clk_125;
+wire clk_12, clk_50, clk_125;
 wire pll_locked;
 
 wire [127:0] status;
-wire [1:0] ar = status[15:14];
 
 wire  [1:0] buttons;
 wire        direct_video;
+wire        forced_scandoubler;
 wire [21:0] gamma_bus;
 
 wire        ioctl_download;
@@ -188,342 +40,350 @@ wire        ioctl_upload;
 wire        ioctl_upload_req;
 wire        ioctl_wr;
 wire        ioctl_rd;
-wire [24:0] ioctl_addr;
+wire [26:0] ioctl_addr;
 wire  [7:0] ioctl_dout;
 wire  [7:0] ioctl_din;
-wire  [7:0] ioctl_index;
+wire [15:0] ioctl_index;
+wire        ioctl_wait;
 
 wire [15:0] joy_0, joy_1;
 wire [15:0] joy = joy_0 | joy_1;
 wire        rom_download = ioctl_download && !ioctl_index;
 wire [15:0] dl_addr = ioctl_addr[15:0];
-wire reset = (RESET | status[0] | buttons[1] | rom_download);
+wire reset_request = status[atari_config_pkg::ST_MAIN_RESET] ||
+                     status[atari_config_pkg::ST_GAME_RESET] || buttons[1] || rom_download;
+wire reset = RESET || reset_request;
 
-wire hblank, vblank;
-wire hs, vs;
-
-wire [11:0] hs_address;
-wire  [7:0] hs_data_in;
-wire  [7:0] hs_data_out;
-wire        hs_write_enable;
-wire        hs_access_read;
-wire        hs_access_write;
-wire        hs_pause;
-wire        hs_configured;
+wire [5:0] earom_addr;
+wire [7:0] earom_din, earom_dout;
+wire       earom_wr, earom_ctrl_wr, earom_reset;
+wire       nvram_loading;
+wire        save_page_write, save_write_zero;
+wire  [7:0] save_page_addr, save_ram_data;
+wire [15:0] save_cpu_pc;
+wire  [4:0] save_cpu_acc;
+wire [10:0] save_ram_addr;
+wire        save_ram_swap;
 
 reg mod_bwidow   = 0;
 reg mod_gravitar = 0;
 reg mod_lunarbat = 0;
-reg mod_spacduel = 0;
 reg [7:0] mod    = 0;
 
 assign {SD_SCK, SD_MOSI, SD_CS} = 'Z;
 assign {UART_RTS, UART_TXD, UART_DTR} = 0;
 
-wire [15:0] sdram_dq_out;
-wire        sdram_dq_oe;
+wire [15:0] sdram_data_out;
+wire        sdram_data_oe;
 wire  [1:0] sdram_dqm;
 
-assign SDRAM_DQ   = sdram_dq_oe ? sdram_dq_out : 16'hzzzz;
+assign SDRAM_DQ   = sdram_data_oe ? sdram_data_out : 16'hzzzz;
 assign SDRAM_DQML = sdram_dqm[0];
 assign SDRAM_DQMH = sdram_dqm[1];
 
-assign VGA_F1    = 0;
 assign VGA_SCALER= 0;
 assign VGA_DISABLE = 0;
 assign VGA_SL = 0;
 assign USER_OUT  = '1;
-wire [2:0] core_led;
-assign LED_USER  = core_led[2] | ioctl_download;
+wire fifo_full;
+assign LED_USER  = fifo_full | ioctl_download;
 assign LED_DISK  = 0;
 assign LED_POWER = 0;
 assign BUTTONS   = 0;
 assign AUDIO_MIX = 0;
-assign HDMI_FREEZE = 0;
-
 assign CLK_VIDEO = clk_125;
-assign VGA_HS = hs;
-assign VGA_VS = vs;
-assign VGA_DE = ~(hblank | vblank);
+	wire [7:0] raw_video_r, raw_video_g, raw_video_b;
+	wire [23:0] paused_rgb;
+	logic video_field, video_freeze;
+	assign VGA_R = paused_rgb[23:16];
+	assign VGA_G = paused_rgb[15:8];
+	assign VGA_B = paused_rgb[7:0];
+	assign VGA_F1 = video_field;
+	assign HDMI_FREEZE = video_freeze;
+	assign HDMI_BLACKOUT = 1'b0;
+	assign HDMI_BOB_DEINT = 1'b0;
 
-// Debounced output mode and 120 Hz selection
-reg [11:0] h_s1 = 0, h_s2 = 0;
-reg [11:0] hdmi_height_candidate = 0;
-reg [11:0] stable_height_reg = 0;
-reg [24:0] hdmi_height_timer = 0;
-reg direct_video_s1 = 0, direct_video_s2 = 0;
-reg direct_video_31khz_s1 = 0, direct_video_31khz_s2 = 0;
+	`include "build_id.v"
+	import vfb_control_pkg::*;
+	import atari_config_pkg::*;
 
-always @(posedge clk_50) begin
-	direct_video_s1 <= direct_video;
-	direct_video_s2 <= direct_video_s1;
-	direct_video_31khz_s1 <= status[115];
-	direct_video_31khz_s2 <= direct_video_31khz_s1;
-
-	if (direct_video_s2)
-		h_s1 <= direct_video_31khz_s2 ? 12'd480 : 12'd240;
-	else
-		h_s1 <= HDMI_HEIGHT;
-	h_s2 <= h_s1;
-
-	if (h_s1 == h_s2) begin
-		if (h_s2 > 12'd200 && h_s2 == hdmi_height_candidate) begin
-			if (hdmi_height_timer < 25'd25_000_000) begin
-				hdmi_height_timer <= hdmi_height_timer + 1'd1;
-			end else begin
-				stable_height_reg <= hdmi_height_candidate;
-			end
-		end else begin
-			hdmi_height_candidate <= h_s2;
-			hdmi_height_timer <= 0;
-			stable_height_reg <= 0;
-		end
+	(* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
+	logic [1:0] platform_reset_pipe = 2'b11, pll_ready_pipe = 2'b00;
+	always_ff @(posedge clk_12 or posedge RESET) begin
+		if (RESET) platform_reset_pipe <= 2'b11;
+		else       platform_reset_pipe <= {platform_reset_pipe[0], 1'b0};
 	end
-end
-
-reg hz_s1 = 0, hz_s2 = 0;
-reg osd_120hz_latched = 0;
-reg [24:0] hz_timer = 0;
-
-always @(posedge clk_50) begin
-	hz_s1 <= status[25];
-	hz_s2 <= hz_s1;
-
-	if (hz_s1 == hz_s2) begin
-		if (hz_s2 != osd_120hz_latched) begin
-			if (hz_timer < 25'd25_000_000) begin
-				hz_timer <= hz_timer + 1'd1;
-			end else begin
-				osd_120hz_latched <= hz_s2;
-				hz_timer <= 0;
-			end
-		end else begin
-			hz_timer <= 0;
-		end
+	always_ff @(posedge clk_12 or negedge pll_locked) begin
+		if (!pll_locked) pll_ready_pipe <= 2'b00;
+		else             pll_ready_pipe <= {pll_ready_pipe[0], 1'b1};
 	end
-end
+	wire platform_reset_src = platform_reset_pipe[1];
+	wire pll_ready_src      = pll_ready_pipe[1];
 
-wire is_120hz_changing = (hz_s2 != osd_120hz_latched) || (hz_timer > 0);
-wire [11:0] STABLE_HEIGHT = is_120hz_changing ? 12'd0 : stable_height_reg;
-wire STABLE_120HZ = osd_120hz_latched & (STABLE_HEIGHT == 12'd720);
+	wire  [127:0]          main_status, stored_status;
+	tri   [35:0]           extension_bus;
+	wire                   settings_commit, settings_echo, settings_clear,
+	                       capture_reply, settings_valid;
+	wire                   reply_pending, profile_info_req;
+	wire  [7:0]            profile_info;
+	wire  [10:0]           ps2_key;
+	wire  [15:0]           menu_mask;
+	wire  [1:0]            profile_resolution, auto_resolution;
+	wire                   auto_height_valid;
+	wire                   display_timeout, display_retry_toggle;
+	wire                   video_resized;
+	wire  [2:0]            video_override;
+	wire                   applied_120hz;
+	vfb_profile_settings_t resolved_settings;
+	logic                  video_supports_120hz;
+	logic                  video_mode_restart, video_mode_toggle;
+	logic [15:0]           osd_menu_mask;
+	logic                  clear_armed = 1'b0;
+	always_comb begin
+		osd_menu_mask                     = menu_mask;
+		osd_menu_mask[MASK_GAME]          = mod_bwidow;
+		osd_menu_mask[MASK_CONFIRM_CLEAR] = clear_armed;
+		osd_menu_mask[MASK_LUNAR_BATTLE]  = mod_lunarbat;
+	end
+	atari_status_guard status_guard (
+		.clk_sys       (clk_12),
+		.ext_bus       (extension_bus),
+		.incoming      (main_status),
+		.reply_pending (reply_pending),
+		.reply_zero    (status == 128'd0),
+		.stored        (stored_status),
+		.commit        (settings_commit),
+		.echo          (settings_echo),
+		.clear_settings(settings_clear),
+		.capture       (capture_reply),
+		.settings_valid(settings_valid)
+	);
 
-// Profile selection and custom settings
-wire [2:0] crt_profile = status[68:66] + 3'd2;
-wire       crt_profile_off        = (crt_profile == 3'd0);
-wire       crt_profile_touch      = (crt_profile == 3'd1);
-wire       crt_profile_typical    = (crt_profile == 3'd2);
-wire       crt_profile_overdriven = (crt_profile == 3'd3);
-wire       crt_profile_neon       = (crt_profile == 3'd4);
-wire       crt_profile_pink       = (crt_profile == 3'd5);
-wire       crt_profile_custom1    = (crt_profile == 3'd6);
-wire       crt_profile_custom2    = (crt_profile == 3'd7);
-wire       crt_profile_flashing   = crt_profile_neon | crt_profile_pink;
+	// Register the menu feedback before the profile controller samples it.
+	logic [1:0] menu_resolution_q      = RES_480P;
+	logic [1:0] menu_auto_resolution_q = RES_480P;
+	logic       menu_auto_valid_q      = 1'b0;
+	logic       menu_freeze_q          = 1'b1,
+	            menu_120hz_q           = 1'b0;
 
-wire [2:0] crt_custom_bloom_width =
-	crt_profile_custom2 ? status[99:97] : status[76:74];
-wire [2:0] crt_custom_halo =
-	crt_profile_custom2 ? status[105:103] : status[82:80];
-wire       crt_custom_active = crt_profile_custom1 | crt_profile_custom2;
-wire       crt_custom_bloom_width_off =
-	crt_custom_active && (crt_custom_bloom_width == 3'd0);
-wire       crt_custom_halo_off =
-	crt_custom_active && (crt_custom_halo == 3'd0);
-wire [1:0] osd_off_tonemapping = status[38:37] + 2'd1;
-wire [1:0] osd_custom1_tonemapping = status[73:72] + 2'd1;
-wire [1:0] osd_custom2_tonemapping = status[96:95] + 2'd1;
+	always_ff @(posedge clk_125) begin
+		menu_resolution_q      <= profile_resolution;
+		menu_auto_resolution_q <= auto_resolution;
+		menu_auto_valid_q      <= auto_height_valid;
+		menu_freeze_q          <= video_freeze;
+		menu_120hz_q           <= video_supports_120hz;
+	end
 
-wire [22:0] crt_custom1_settings = {
-	status[71:69],
-	osd_custom1_tonemapping,
-	status[76:74],
-	status[79:77],
-	status[82:80],
-	status[84:83],
-	status[86:85],
-	status[87],
-	status[90:88],
-	status[91]
-};
+	wire main_ready = settings_valid && !stored_status[ST_MAIN_RESET];
 
-wire [22:0] crt_custom2_settings = {
-	status[94:92],
-	osd_custom2_tonemapping,
-	status[99:97],
-	status[102:100],
-	status[105:103],
-	status[107:106],
-	status[109:108],
-	status[110],
-	status[113:111],
-	status[114]
-};
+	// Save Now, erase confirmation and framing edits require a fresh menu
+	// action. Ignore startup settings and status replies echoed by Main.
+	wire nvram_menu = OSD_STATUS && main_ready && !reset && !nvram_loading;
+	wire menu_write = nvram_menu && settings_commit && !settings_echo;
+	wire save_nvram = menu_write && main_status[ST_SAVE] && !stored_status[ST_SAVE];
+	wire clear_select = menu_write && main_status[ST_CLEAR_NVRAM] &&
+	                    !stored_status[ST_CLEAR_NVRAM];
+	wire clear_nvram = menu_write && clear_armed && main_status[ST_CONFIRM_CLEAR] &&
+	                   !stored_status[ST_CONFIRM_CLEAR] && !main_status[ST_CLEAR_NVRAM];
 
-`include "build_id.v" 
+	always_ff @(posedge clk_12) begin
+		if (!nvram_menu || settings_clear || clear_nvram) clear_armed <= 1'b0;
+		else if (clear_select) clear_armed <= !clear_armed;
+	end
+
+	// Coin and Fire Right (Fire in Gravitar and Lunar Battle) on one controller.
+	wire rescue_480p_combo = (joy_0[10] && joy_0[4]) ||
+	                         (joy_1[10] && joy_1[4]);
+
+	atari_profile_control #(
+		.DEBOUNCE_CYCLES(29'd9_072_581),
+		.REVERT_CYCLES  (29'd120_967_740),
+		.RESCUE_CYCLES  (28'd36_290_322)
+	) profile_control (
+		.clk_sys             (clk_12),
+		.reset               (platform_reset_src || !pll_ready_src || rom_download),
+		.commit              (settings_commit),
+		.echo                (settings_echo),
+		.clear_settings      (settings_clear),
+		.stored              (stored_status),
+		.incoming            (main_status),
+		.main_ready          (main_ready),
+		.settings_ready      (settings_valid && !rom_download),
+		.video_resolution    (menu_resolution_q),
+		.auto_resolution     (menu_auto_resolution_q),
+		.auto_height_valid   (menu_auto_valid_q),
+		.video_freeze        (menu_freeze_q),
+		.video_supports_120hz(menu_120hz_q),
+		.osd_open            (OSD_STATUS),
+		.rescue_combo        (joy[10] && joy[5]),
+		.rescue_480p_combo   (rescue_480p_combo),
+		.ps2_key             (ps2_key),
+		.custom_1_settings   (),
+		.custom_2_settings   (),
+		.resolved_settings   (resolved_settings),
+		.profile             (),
+		.video_override      (video_override),
+		.applied_120hz       (applied_120hz),
+		.display_timeout     (display_timeout),
+		.display_retry_toggle(display_retry_toggle),
+		.video_resized       (video_resized),
+		.status              (status),
+		.reply_pending       (reply_pending),
+		.custom_editable     (),
+		.menu_mask           (menu_mask),
+		.info_req            (profile_info_req),
+		.info                (profile_info)
+	);
+
+localparam logic [7:0] OSD_VLINE = 8'h89;
 localparam CONF_STR = {
 	"Black Widow;;",
 	"-;",
-	"P3,Video Options;",
-	"P3-;",
-	"P3O[15:14],Aspect ratio,Optimized,Stretched,Pixel Perfect;",
-	"D3P3O[25],120Hz (720p only),Off,On;",
-	"h0P3O[115],Direct Video Scan Rate,15 kHz,31 kHz;",
-	"P3O[40:39],Buffer Mode,EOF + VBL,VBL,EOF;",
-	"P3-;",
-	"P3O[68:66],Profile,80s Cruise Control,80s Overdrive,Neon Fever Dream,Pinktoe Tarantula,Custom 1,Custom 2,Off,A Touch of CRT;",
-	"h7P3O[30:28],Dot Scale,Auto,Pixel,2x,2.5x;",
-	"h7P3O[38:37],Tone Mapping,Linear 2,Bright,Off,Linear 1;",
-	"h7P3O[56:55],Phosphor Decay,Off,LUT A,LUT B,LUT C;",
-	"h7P3-;",
-	"h7P3-, For advanced settings;",
-	"h7P3-, select Custom Profiles 1/2;",
-	"h8P3-;",
-	"h8P3-,This profile adds a subtle;",
-	"h8P3-,CRT halo and bloom effect,;",
-	"h8P3-,to modern AA vector drawing;",
-	"h8P3-;",
-	"h8P3-,   Use Custom Profiles 1/2;",
-	"h8P3-, to create your own effects;",
-	"h9P3-;",
-	"h9P3-,Step away from the modern..;",
-	"h9P3-,The Amplifone Slot-Mask adds;",
-	"h9P3-,faint vertical CRT stripes +;",
-	"h9P3-,richer halos and blooming.;",
-	"h9P3-,A new color space setting;",
-	"h9P3-,delivers authentic blues.;",
-	"h9P3-;",
-	"h9P3-,Warning: Overdrive is next;",
-	"hAP3-;",
-	"hAP3-,A remote arcade in the 80s:;",
-	"hAP3-,CRTs overdriven and abused;",
-	"hAP3-,pulsate with vector glow.;",
-	"hAP3-;",
-	"hAP3-,Phosphor decay simulation;",
-	"hAP3-,depends highly on your;",
-	"hAP3-,monitor's panel type and;",
-	"hAP3-,settings;",
-	"hAP3-;",
-	"hBP3-;",
-	"hBP3-,     Epilepsy warning:;",
-	"hBP3-,    excessive flashing;",
-	"hBP3-,       bright lights;",
-	"hBP3-;",
-	"hBP3-,   Use Custom Profiles 1/2;",
-	"hBP3-, to create your own effects;",
-	"hDP3O[71:69],> Dot Scale,Auto,Pixel,2x,2.5x;",
-	"hDP3O[73:72],> Tone Mapping,Linear 2,Bright,Off,Linear 1;",
-	"hDP3O[76:74],> Bloom Width,Off,Thin,Tight,Soft,Normal,Broad,Wide-,Wide;",
-	"hDD5P3O[79:77],> Bloom Curve,Minimal,Min+,Mild,Mild+,Moderate,Mod+,Strong-,Strong;",
-	"hDP3O[82:80],> Halo,Off,0.25x,0.33x,0.5x,0.75x,1.0x,1.25x,1.5x;",
-	"hDD6P3O[84:83],> Halo Spread,Original,Wide 1,Wide 2,Wide 3;",
-	"hDP3O[86:85],> Phosphor Decay,Off,LUT A,LUT B,LUT C;",
-	"hDP3O[87],> Color Space,Off,Amp709;",
-	"hDP3O[90:88],> Color Channels,RGB,RBG,GRB,GBR,BRG,BGR,B/W,Toe;",
-	"hDP3O[91],> Slot Mask,Off,On;",
-	"hEP3O[94:92],> Dot Scale,Auto,Pixel,2x,2.5x;",
-	"hEP3O[96:95],> Tone Mapping,Linear 2,Bright,Off,Linear 1;",
-	"hEP3O[99:97],> Bloom Width,Off,Thin,Tight,Soft,Normal,Broad,Wide-,Wide;",
-	"hED5P3O[102:100],> Bloom Curve,Minimal,Min+,Mild,Mild+,Moderate,Mod+,Strong-,Strong;",
-	"hEP3O[105:103],> Halo,Off,0.25x,0.33x,0.5x,0.75x,1.0x,1.25x,1.5x;",
-	"hED6P3O[107:106],> Halo Spread,Original,Wide 1,Wide 2,Wide 3;",
-	"hEP3O[109:108],> Phosphor Decay,Off,LUT A,LUT B,LUT C;",
-	"hEP3O[110],> Color Space,Off,Amp709;",
-	"hEP3O[113:111],> Color Channels,RGB,RBG,GRB,GBR,BRG,BGR,B/W,Toe;",
-	"hEP3O[114],> Slot Mask,Off,On;",
-	"-;",
-	"h2O6,Fire Controls,Normal,P2 Controller;",
-	"h2-;",
-	"H1OR,Autosave Hiscores,Off,On;",
-	"P1,Pause options;",
-	"P1O[116],Pause when OSD is open,Off,On;",
-	"P1O[117],Dim video after 10s,On,Off;",
-	"-;",
-	"DIP;",
-	"-;",
-	"R0,Reset;",
-	"J1,Fire Right,Fire Left,Fire Up,Fire Down,Start 1,Start 2,Coin,Pause,Aux Coin;",
+		"P1,Video Profiles & Effects;",
+		"P1O[14:12],Profile,80s Cruise Control,80s Overdrive,Neon Fever Dream,Pinktoe Tarantula,Custom 1,Custom 2,A Touch of CRT;",
+
+		"HBP1-;",
+		"H9hAhBP1-;",
+
+		"H9HAHBP1-,Step away from the modern..;",
+		"H9HAHBP1-,The Amplifone Slot-Mask;",
+		"H9HAHBP1-,adds faint vertical CRT;",
+		"H9HAHBP1-,stripes + richer halos;",
+		"H9HAHBP1-,and blooming.;",
+		"H9HAHBP1-,A new color space setting;",
+		"H9HAHBP1-,delivers authentic blues.;",
+		"H9HAHBP1-;",
+		"H9HAHBP1-,Warning: Overdrive is next;",
+
+		"h9HAHBP1-,A remote arcade in the 80s:;",
+		"h9HAHBP1-,CRTs overdriven and abused;",
+		"h9HAHBP1-,pulsate with vector glow.;",
+		"h9HAHBP1-;",
+		"h9HAHBP1-,Phosphor decay simulation;",
+		"h9HAHBP1-,depends highly on your;",
+		"h9HAHBP1-,monitor's panel type and;",
+		"h9HAHBP1-,settings;",
+
+		"H9hAHBP1-,Drift into an 80s arcade;",
+		"H9hAHBP1-,where neon flickers softly;",
+		"H9hAHBP1-,and the colors bleed;",
+		"H9hAHBP1-,into your dreams.;",
+
+		"h9hAHBP1-,Meet Pinktoe Tarantula...;",
+		"h9hAHBP1-,Black Widow's alter ego.;",
+		"h9hAHBP1-,Red and Pink trade places;",
+		"h9hAHBP1-,in this pulsating web;",
+		"h9hAHBP1-,of neon light.;",
+
+		"hAHBP1-;",
+		"hAHBP1-,     Epilepsy warning:;",
+		"hAHBP1-,    excessive flashing;",
+		"hAHBP1-,       bright lights;",
+		"hAHBP1-;",
+		"hAHBP1-,   Use Custom Profiles 1/2;",
+		"hAHBP1-, to create your own effects;",
+
+		"H9hAhBP1-,This profile adds a subtle;",
+		"H9hAhBP1-,CRT halo and bloom effect;",
+		"H9hAhBP1-,to modern AA vector drawing;",
+		"H9hAhBP1-;",
+		"H9hAhBP1-,   Use Custom Profiles 1/2;",
+		"H9hAhBP1-, to create your own effects;",
+
+		"HAHBP1-;",
+		"HAHBP1-,For advanced settings;",
+		"HAHBP1-,select Custom Profiles 1/2;",
+
+		"hCH9P1O[26:24],", OSD_VLINE, "Dot Scale,1x,1.5x,2x,2.5x,3x,4x,5x;",
+		"hCH9P1O[17:16],", OSD_VLINE, "Tone Mapping,Linear 1,Linear 2,Bright,Off;",
+		"hCH9D7P1O[33:31],", OSD_VLINE, "Bloom Width,Off,Thin,Tight,Soft,Normal,Broad,Wide-,Wide;",
+		"hCH9H5D7P1O[36:34],", OSD_VLINE, "Bloom Curve,Minimal,Min+,Mild,Mild+,Moderate,Mod+,Strong-,Strong;",
+		"hCH9D7P1O[39:37],", OSD_VLINE, "Halo,Off,0.25x,0.33x,0.5x,0.75x,1.0x,1.25x,1.5x;",
+		"hCH9H6D7P1O[42:40],", OSD_VLINE, "Halo Curve,Minimal,Min+,Mild,Mild+,Moderate,Mod+,Strong-,Strong;",
+		"hCH9H6D7P1O[44:43],", OSD_VLINE, "Halo Spread,Original,Wide 1,Wide 2,Wide 3;",
+		"hCH9H6D7P1O[47:45],", OSD_VLINE, "Halo Compression,Off,2,4,6,8,16,24,32;",
+		"hCH9H6D7P1O[48],", OSD_VLINE, "Halo Grid,16x16,8x8;",
+		"hCH9P1O[30:29],", OSD_VLINE, "Inter-Frame Decay,Off,Short,Medium,Long;",
+		"hCH9P1O[28:27],", OSD_VLINE, "Intra-Frame Decay,Off,LUT A,LUT B,LUT C;",
+		"hCH9D7P1O[21],", OSD_VLINE, "Color Space,Off,Amp709;",
+		"hCH9D7P1O[20:18],", OSD_VLINE, "Color Channels,RGB,RBG,GRB,GBR,BRG,BGR,B/W,Toe;",
+		"hCH9D7P1O[23:22],", OSD_VLINE, "Slot Mask,Off,Mild,Medium,Max;",
+		"hCh9P1O[90:88],", OSD_VLINE, "Dot Scale,1x,1.5x,2x,2.5x,3x,4x,5x;",
+		"hCh9P1O[81:80],", OSD_VLINE, "Tone Mapping,Linear 1,Linear 2,Bright,Off;",
+		"hCh9D7P1O[97:95],", OSD_VLINE, "Bloom Width,Off,Thin,Tight,Soft,Normal,Broad,Wide-,Wide;",
+		"hCh9H5D7P1O[100:98],", OSD_VLINE, "Bloom Curve,Minimal,Min+,Mild,Mild+,Moderate,Mod+,Strong-,Strong;",
+		"hCh9D7P1O[103:101],", OSD_VLINE, "Halo,Off,0.25x,0.33x,0.5x,0.75x,1.0x,1.25x,1.5x;",
+		"hCh9H6D7P1O[106:104],", OSD_VLINE, "Halo Curve,Minimal,Min+,Mild,Mild+,Moderate,Mod+,Strong-,Strong;",
+		"hCh9H6D7P1O[108:107],", OSD_VLINE, "Halo Spread,Original,Wide 1,Wide 2,Wide 3;",
+		"hCh9H6D7P1O[111:109],", OSD_VLINE, "Halo Compression,Off,2,4,6,8,16,24,32;",
+		"hCh9H6D7P1O[112],", OSD_VLINE, "Halo Grid,16x16,8x8;",
+		"hCh9P1O[94:93],", OSD_VLINE, "Inter-Frame Decay,Off,Short,Medium,Long;",
+		"hCh9P1O[92:91],", OSD_VLINE, "Intra-Frame Decay,Off,LUT A,LUT B,LUT C;",
+		"hCh9D7P1O[85],", OSD_VLINE, "Color Space,Off,Amp709;",
+		"hCh9D7P1O[84:82],", OSD_VLINE, "Color Channels,RGB,RBG,GRB,GBR,BRG,BGR,B/W,Toe;",
+		"hCh9D7P1O[87:86],", OSD_VLINE, "Slot Mask,Off,Mild,Medium,Max;",
+		"P2,Video Geometry;",
+		"P2O[77:75],Orientation,Normal,Rotate 90 CW,Rotate 180,Rotate 90 CCW,Mirror H,Mirror V,Mirror H+90CW,Mirror H+90CCW;",
+		"P2O[64:63],Zoom,Normal,Overscan,Wide;",
+		"H2P2-;",
+		"H2P2O[65],Geometry,Atari Calibration,Geometric;",
+		"hDP2-;",
+		"h3P2O[59:57],CRT V-Offset,0,+4,+8,+12,-4,-8,-10;",
+		"h4P2O[59:57],CRT V-Offset,0,+2,+4,+6,-2,-4,-6;",
+		"hDP2O[62:60],CRT H-Offset,0,+1,+2,+3,-1,-2,-3;",
+		"-;",
+		"P3,System;",
+		"P3O[10],PCB Audio Filter,On,Off;",
+		"P3-;",
+		"P3O[5],Pause when OSD is open,Off,On;",
+		"P3O[6],Dim video after 60s,On,Off;",
+		"P3-;",
+		"P3-,NVRAM & High Scores;",
+		"P3T[4],", OSD_VLINE, "Save Now;",
+		"P3O[3],", OSD_VLINE, "Autosave on Menu,On,Off;",
+		"H1P3T[1],", OSD_VLINE, "Clear;",
+		"h1P3T[1],", OSD_VLINE, "Clear: Cancel Erase;",
+		"h1P3T[2],", OSD_VLINE, "       Confirm Erase;",
+		"hEP5,Controls;",
+		"hEP5O[8],Fire Controls,Normal,P2 Controller;",
+		"DIP;",
+		"-;",
+		"P6,Core Info;",
+		"P6-;",
+		"P6-,Atari Black Widow;",
+		"P6-,Gravitar and Lunar Battle;",
+		"P6-,     by Videodr0me 2026;",
+		"P6-;",
+		"P6-,If you enjoy reliving the;",
+		"P6-,golden age of arcade games;",
+		"P6-,please support my work and;",
+		"P6-,future updates:;",
+		"P6-;",
+		"P6-,buymeacoffee.com/videodr0me;",
+		"P4,Service Menu;",
+		"P4-,WARNING: Leave at default!;",
+		"P4-,Changes can degrade image;",
+		"P4-,quality or exceed CRT specs;",
+		"P4-,       See README.md;",
+		"P4-;",
+		"P4O[119:117],Override,Auto  Next: 240p ,240p  Next: 480i ,480i  Next: 480p ,480p  Next: 720p ,720p  Next: 1080p,1080p Next: Auto ;",
+		"dFP4T[116],   Keep Resolution (10s);",
+		"h0P4O[56],        120 Hz,Off        ,On         ;",
+		"P4-;",
+		"P4O[79:78],Aspect Ratio,Auto,Scale AR,Stretched,Pixel Perfect;",
+		"P4-;",
+		"P4O[11],Effects Bypass,Off,On;",
+		"P4O[127:126],Buffer Mode,EOF + VBL,VBL,EOF;",
+		"P4O[123:122],Bloom Exponent,2.50,2.25,2.00,1.50;",
+		"-;",
+		"R7,Reset;",
+	"J1,Fire Right,Fire Left,Fire Up,Fire Down,Start 1,Start 2,Coin,Pause,Aux Coin,Coin Right;",
 	"jn,A,Y,X,B,Start,Select,R,L;",
-	"V,v3.00.",`BUILD_DATE
+		"I,Profile: 80s Cruise Control,Profile: 80s Overdrive,Profile: Neon Fever Dream,Profile: Pinktoe Tarantula,Profile: Custom 1,Profile: Custom 2,Profile: A Touch of CRT,Copied to Custom 1,Copied to Custom 2,Video override reverted,Video mode: 480i,Video mode: 240p,Reading display size,Video mode: 480p;",
+		"v,2;",
+	"V,v3.10.",`BUILD_DATE
 };
 
-
-/*
--------------------------------------------------------------------------------
-Settings of 8-Toggle Switch on Black Widow CPU PCB (at D4)
- 8   7   6   5   4   3   2   1   Option
--------------------------------------------------------------------------------
-Off Off                          1 coin/1 credit <
-On  On                           1 coin/2 credits
-On  Off                          2 coins/1 credit
-Off On                           Free play
-
-        Off Off                  Right coin mechanism x 1 <
-        On  Off                  Right coin mechanism x 4
-        Off On                   Right coin mechanism x 5
-        On  On                   Right coin mechanism x 6
-
-                Off              Left coin mechanism x 1 <
-                On               Left coin mechanism x 2
-
-                    Off Off Off  No bonus coins (0)* <
-                    Off On  On   No bonus coins (6)
-                    On  On  On   No bonus coins (7)
-
-                    On  Off Off  For every 2 coins inserted,
-                                 logic adds 1 more coin (1)
-                    Off On  Off  For every 4 coins inserted,
-                                 logic adds 1 more coin (2)
-                    On  On  Off  For every 4 coins inserted,
-                                 logic adds 2 more coins (3)
-                    Off Off On   For every 5 coins inserted,
-                                 logic adds 1 more coin (4)
-                    On  Off On   For every 3 coins inserted,
-                                 logic adds 1 more coin (5)
-
--------------------------------------------------------------------------------
-
-* The numbers in parentheses will appear on the BONUS ADDER line in the
-  Operator Information Display (Figure 2-1) for these settings.
-< Manufacturer's recommended setting
-
-
-                Table 1-3  Switch Settings for Special Options
-
--------------------------------------------------------------------------------
-Settings of 4-Toggle Switch on Black Widow CPU PCB (at P10/11)
- 4   3   2   1                   Option
--------------------------------------------------------------------------------
-            On                   Credits counted on one coin counter
-            Off                  Credits counted on two separate coin counters
--------------------------------------------------------------------------------
-
-
-          Table 1-4  Switch Settings for Bonus and Difficulty Options
-
--------------------------------------------------------------------------------
-Settings of 8-Toggle Switch on Black Widow CPU PCB (at B4)
- 8   7   6   5   4   3   2   1   Option
--------------------------------------------------------------------------------
-Off Off                          Maximum start at level 13
-On  Off                          Maximum start at level 21 <
-Off On                           Maximum start at level 37
-On  On                           Maximum start at level 53
-
-        Off Off                  3 spiders per game <
-        On  Off                  4 spiders per game
-        Off On                   5 spiders per game
-        On  On                   6 spiders per game
-
-                Off Off          Easy game play
-                On  Off          Medium game play <
-                Off On           Hard game play
-                On  On           Demonstration mode
-
-                        Off Off  Bonus spider every 20,000 points <
-                        On  Off  Bonus spider every 30,000 points
-                        Off On   Bonus spider every 40,000 points
-                        On  On   No bonus
-
-*/
 
 // Clock generation
 
@@ -532,10 +392,10 @@ assign SDRAM_CLK = ~clk_125;
 pll pll
 (
 	.refclk(CLK_50M),
-	.rst(0),
+	.rst(1'b0),
 	.outclk_0(clk_50),
 	.outclk_1(clk_12),
-	.outclk_2(clk_6),
+	.outclk_2(),
 	.outclk_3(clk_125),
 	.locked(pll_locked)
 );
@@ -546,31 +406,25 @@ hps_io #(.CONF_STR(CONF_STR)) hps_io
 	.HPS_BUS(HPS_BUS),
 
 	.buttons(buttons),
-	.status(status),
-	.status_menumask({
-		1'b0,
-		crt_profile_custom2,
-		crt_profile_custom1,
-		1'b0,
-		crt_profile_flashing,
-		crt_profile_overdriven,
-		crt_profile_typical,
-		crt_profile_touch,
-		crt_profile_off,
-		crt_custom_halo_off,
-		crt_custom_bloom_width_off,
-		1'b0,
-		STABLE_HEIGHT != 12'd720,
-		mod_bwidow,
-		~hs_configured,
-		direct_video
-	}),
+		.video_rotated(1'b0),
+		.new_vmode(video_mode_toggle),
+		.status(main_status),
+		.status_in(status),
+		.status_set(capture_reply),
+		.EXT_BUS(extension_bus),
+		.ps2_key(ps2_key),
+		.info_req(profile_info_req),
+		.info(profile_info),
+		.status_menumask(osd_menu_mask),
 	.gamma_bus(gamma_bus),
 	.direct_video(direct_video),
+	.forced_scandoubler(forced_scandoubler),
 
 	.ioctl_download(ioctl_download),
 	.ioctl_upload(ioctl_upload),
 	.ioctl_upload_req(ioctl_upload_req),
+	.ioctl_upload_index(8'd4),
+	.ioctl_wait(ioctl_wait),
 	.ioctl_wr(ioctl_wr),
 	.ioctl_rd(ioctl_rd),
 	.ioctl_addr(ioctl_addr),
@@ -587,12 +441,15 @@ always @(posedge clk_12) begin
 	mod_bwidow     <= ( mod == 0 );
 	mod_gravitar   <= ( mod == 1 );
 	mod_lunarbat   <= ( mod == 2 );
-	mod_spacduel   <= ( mod == 3 );
 end
 
-// DIP-switch data from the MRA
+// MRA bytes 0 and 1 supply D4 and B4 (SP-234 sheet 7A). The CPU reads
+// them through POKEY ALLPOT at $6008 and $6808. Coinage uses D4 on
+// Black Widow and B4 on Gravitar.
 reg [7:0] sw[8];
-always @(posedge clk_12) if (ioctl_wr && (ioctl_index==254) && !ioctl_addr[24:3]) sw[ioctl_addr[2:0]] <= ioctl_dout;
+always @(posedge clk_12)
+	if (ioctl_wr && ioctl_index == 16'd254 && !ioctl_addr[26:3])
+		sw[ioctl_addr[2:0]] <= ioctl_dout;
 
 
 wire m_up     = joy_0[3];
@@ -600,91 +457,123 @@ wire m_down   = joy_0[2];
 wire m_left   = joy_0[1];
 wire m_right  = joy_0[0];
 
-// Black Widow fire source: mapped P1 inputs or P2 directional inputs.
-wire m_fire_up     = (mod_bwidow && status[6]) ? joy_1[3] : joy_0[6];
-wire m_fire_down   = (mod_bwidow && status[6]) ? joy_1[2] : joy_0[7];
-wire m_fire_left   = (mod_bwidow && status[6]) ? joy_1[1] : joy_0[5];
-wire m_fire_right  = (mod_bwidow && status[6]) ? joy_1[0] : joy_0[4];
+// Black Widow can use P2 directions to fire. On Gravitar and Lunar Battle,
+// P1 joystick bits 4, 5 and 7 control Fire, Thrust and Shield.
+wire m_fire_up     = (mod_bwidow && status[ST_P2]) ? joy_1[3] : joy_0[6];
+wire m_fire_down   = (mod_bwidow && status[ST_P2]) ? joy_1[2] : joy_0[7];
+wire m_fire_left   = (mod_bwidow && status[ST_P2]) ? joy_1[1] : joy_0[5];
+wire m_fire_right  = (mod_bwidow && status[ST_P2]) ? joy_1[0] : joy_0[4];
 
-wire m_start1 = joy[8];
-wire m_start2 = joy[9];
-wire m_coin    = joy[10];
-wire m_coin2   = 0;
-wire m_pause   = joy[11];
-wire m_auxcoin = joy[12];
+wire m_start1     = joy[8];
+wire m_start2     = joy[9];
+wire m_coin       = joy[10];
+wire m_pause      = joy[11];
+wire m_auxcoin    = joy[12];
+wire m_coin_right = joy[13];
 
 
 // Pause controller
 wire pause_cpu;
-wire [11:0] pause_rgb_unused;
-pause #(4,4,4,50) pause (
-	.clk_sys(clk_12),
-	.reset(reset),
-	.user_button(m_pause),
-	.pause_request(hs_pause),
-	.options({~status[117], status[116]}),
-	.OSD_STATUS(OSD_STATUS),
-	.r(4'd0),
-	.g(4'd0),
-	.b(4'd0),
-	.pause_cpu(pause_cpu),
-	.rgb_out(pause_rgb_unused)
-);
+wire avg_source_tick;
+wire earom_busy;
+	// Compare only the fields that move new vectors. Lunar Battle has fixed geometry.
+	function automatic logic [5:0] framing(input logic [127:0] cfg);
+		logic [1:0] zoom;
+		zoom = cfg[ZOOM_LSB +: 2];
+		framing = {cfg[ORIENTATION_LSB +: 3], zoom == 2'd3 ? 2'd0 : zoom,
+		           !mod_lunarbat && cfg[ST_GEOMETRIC]};
+	endfunction
 
+	wire framing_changed = menu_write && !settings_clear &&
+	                       framing(main_status) != framing(stored_status);
+	wire        pause_dim;
+	(* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
+	logic [1:0] pause_dim_sync = 2'b00;
+
+	always_ff @(posedge clk_125)
+		pause_dim_sync <= {pause_dim_sync[0], pause_dim};
+
+	assign paused_rgb = pause_dim_sync[1] ? {raw_video_r >> 1, raw_video_g >> 1, raw_video_b >> 1}
+	                                      : {raw_video_r, raw_video_g, raw_video_b};
+
+	pause #(.RW(8), .GW(8), .BW(8), .CLK_HZ(12_096_774)) pause_inst (
+		.clk_sys(clk_12),
+		.reset(reset),
+		.user_button(m_pause),
+		.pause_request(1'b0),
+		.video_resized(video_resized),
+		.framing_changed(framing_changed),
+		.machine_running(avg_source_tick),
+		.save_busy(earom_busy),
+		.options({~status[ST_DIM], status[ST_OSD_PAUSE]}),
+		.OSD_STATUS(OSD_STATUS),
+		.r(8'd0),
+		.g(8'd0),
+		.b(8'd0),
+		.pause_cpu(pause_cpu),
+		.dim_video(pause_dim),
+		.rgb_out()
+	);
 reg [7:0] input_0;
-reg [7:0] input_1;
-reg [7:0] input_2;
 reg [7:0] input_3;
 reg [7:0] input_4;
-reg clk3k;
 
-// Game-specific DIP and input wiring
+// Map active-low coin and service inputs to IN0 and game controls to IN3 and IN4.
+//
+// All three Gravitar revisions follow Atari's manual (TM-206, Table 1-3) and differ
+// from MAME's reversed difficulty labels. D4 switch 4 ON sets bit 4 at
+// $6008 for Easy. OFF clears it for Hard. Self-test selects E or H at
+// $EF24 (Ver 1), $EF2B (Ver 2) or $EF39 (Ver 3).
 always @(*) begin
-
 	input_0 = 8'hff;
-	input_1 = sw[0];
-	input_2 = sw[1];
 	input_3 = 8'hff;
 	input_4 = 8'hff;
 
+	if (mod_bwidow || mod_gravitar || mod_lunarbat)
+		input_0 = ~{ 1'b0, 1'b1, sw[2][1], sw[2][0], 1'b0, m_auxcoin, m_coin, m_coin_right };
+
+	// P10/11 switches 2-4 drive OPTION2:0 on IN3[7:5].
 	if (mod_bwidow) begin
-		input_0 = ~{ 1'b0, 1'b1, sw[2][1], sw[2][0], 1'b0, m_auxcoin, m_coin, m_coin2 };
-		// P10/11 switches 2-4 drive OPTION2:0 on IN3[7:5].
 		input_3 = ~{ sw[2][4:2], 1'b0, m_up, m_down, m_left, m_right };
 		input_4 = ~{ 1'b0, m_start2, m_start1, 1'b0, m_fire_up, m_fire_down, m_fire_left, m_fire_right };
-	end
-	else if (mod_gravitar) begin
-		input_0 = ~{ 1'b0, 1'b1, sw[2][1], sw[2][0], 1'b0, m_auxcoin, m_coin, m_coin2 };
-		// P10/11 switches 2-4 drive OPTION2:0 on IN3[7:5].
+	end else if (mod_gravitar || mod_lunarbat) begin
 		input_3 = ~{ sw[2][4:2], m_fire_left, m_left, m_right, m_fire_right, m_fire_down };
 		input_4 = ~{ 1'b0, m_start2, m_start1, 5'b0 };
 	end
-	else if (mod_lunarbat) begin
-		input_0 = ~{ 1'b0, 1'b1, sw[2][1], sw[2][0], 2'b0, (m_coin | m_auxcoin), m_coin2 };
-		input_3 = ~{ 3'b0, m_fire_left, m_left, m_right, m_fire_right, m_fire_down };
-		input_4 = ~{ 1'b0, m_start2, m_start1, 5'b0 };
-	end
-	else if (mod_spacduel) begin
-	end
 end
 
-wire [7:0] audio;
-assign AUDIO_L = {audio, audio};
+wire [7:0] pokey_a, pokey_b;
 assign AUDIO_R = AUDIO_L;
 assign AUDIO_S = 0;
 
-wire [13:0] avg_x;
-wire [13:0] avg_y;
+wire signed [15:0] avg_x;
+wire signed [15:0] avg_y;
 wire [7:0]  avg_z_raw;
 wire [7:0]  avg_z;
 wire [2:0]  avg_rgb;
 wire        avg_is_dot;
 wire        avg_halted;
 
+// The AVG and both POKEYs share the machine enable. A pause takes effect
+// after the 6502 finishes its current write sequence.
+bwidow_audio audio (
+	.clk        (clk_12),
+	.reset      (reset || nvram_loading),
+	.enable     (avg_source_tick),
+	.gravitar   (mod_gravitar || mod_lunarbat),
+	.filter_off (status[ST_AUDIO_FILTER_OFF]),
+	.pokey_a    (pokey_a),
+	.pokey_b    (pokey_b),
+	.pcm        (AUDIO_L)
+);
+
+wire machine_reset = platform_reset_src || reset_request;
+
 BWIDOW_TOP BWIDOW_TOP
 (
-	.AUDIO_OUT(audio),
-	
+	.POKEYA_AUDIO(pokey_a),
+	.POKEYB_AUDIO(pokey_b),
+
 	.dn_addr(dl_addr),
 	.dn_wr(ioctl_wr & rom_download),
 	.dn_data(ioctl_dout),
@@ -695,38 +584,38 @@ BWIDOW_TOP BWIDOW_TOP
 	.AVG_RGB_OUT(avg_rgb),
 	.AVG_IS_DOT_OUT(avg_is_dot),
 	.AVG_HALTED_OUT(avg_halted),
-	
+	.AVG_SOURCE_TICK(avg_source_tick),
+
 	.input_0(input_0),
 	.input_3(input_3),
 	.input_4(input_4),
 
-	.SW_B4(input_2),
-	.SW_D4(input_1),
+	.SW_B4(sw[1]),
+	.SW_D4(sw[0]),
 
-	.RESET_L(~reset),
-	.clk_6(clk_6),
+	.RESET_L(~machine_reset),
+	.NVRAM_LOADING(nvram_loading),
 	.clk_12(clk_12),
 
 	.pause_h(pause_cpu),
 
-	.hs_address(hs_address),
-	.hs_data_out(hs_data_out),
-	.hs_data_in(hs_data_in),
-	.hs_write(hs_write_enable)
+	.earom_addr(earom_addr),
+	.earom_din(earom_din),
+	.earom_wr(earom_wr),
+	.earom_ctrl_wr(earom_ctrl_wr),
+	.earom_dout(earom_dout),
+	.page_write(save_page_write),
+	.page_addr(save_page_addr),
+	.write_zero(save_write_zero),
+	.cpu_pc(save_cpu_pc),
+	.cpu_acc(save_cpu_acc),
+	.ram_addr(save_ram_addr),
+	.ram_data(save_ram_data),
+	.ram_swap(save_ram_swap),
+	.earom_reset(earom_reset)
 );
 
-wire [2:0] effective_dot_mode;
-wire [1:0] effective_tonemapping;
-wire [2:0] effective_bloom_width;
-wire [2:0] effective_bloom_curve;
-wire [2:0] effective_halo_filter;
-wire [1:0] effective_halo_spread;
-wire [1:0] effective_phosphor_mode;
-wire       effective_color_space;
-wire [2:0] effective_color_channels;
-wire       effective_slot_mask;
-wire       effective_full_bypass;
-
+	wire [1:0] effective_tonemapping = resolved_settings.tone;
 (* romstyle = "logic" *) reg [7:0] z_lut[0:255] = '{default:0};
 initial begin
 	z_lut[0] = 8'd0; z_lut[1] = 8'd2; z_lut[2] = 8'd3; z_lut[3] = 8'd5; z_lut[4] = 8'd7;
@@ -786,7 +675,7 @@ end
 wire raw_beam_on = (|avg_z_raw && (avg_rgb != 3'b000));
 reg raw_beam_on_d = 0;
 always @(posedge clk_12)
-	raw_beam_on_d <= raw_beam_on;
+	if (avg_source_tick) raw_beam_on_d <= raw_beam_on;
 
 wire [8:0] z_base = {1'b0, avg_z_raw};
 wire [8:0] z_inertia_soft = (raw_beam_on && !raw_beam_on_d) ? (z_base + (z_base >> 1)) : z_base;
@@ -798,435 +687,129 @@ wire [16:0] linear2_mult = avg_z * 17'd389;
 wire [7:0] linear2_final_z = (avg_z >= 8'd168) ? 8'd255 : linear2_mult[15:8];
 
 wire [7:0] final_z =
-	(effective_tonemapping == 2'd0) ? linear1_final_z :
-	(effective_tonemapping == 2'd1) ? linear2_final_z :
-	(effective_tonemapping == 2'd2) ? z_lut[avg_z] :
-	avg_z;
+	(effective_tonemapping == TONE_LINEAR1) ? linear1_final_z :
+	(effective_tonemapping == TONE_LINEAR2) ? linear2_final_z :
+	(effective_tonemapping == TONE_BRIGHT)  ? z_lut[avg_z] :
+	                                          avg_z;
 
-reg [11:0] fb_width = 12'd640;
-reg [11:0] fb_height = 12'd480;
-reg [11:0] x_center = 12'd320;
-reg [11:0] y_center = 12'd237;
-reg [12:0] auto_arx = 13'h1000 | 13'd640;
-reg [12:0] auto_ary = 13'h1000 | 13'd480;
+	(* altera_attribute = "-name SYNCHRONIZER_IDENTIFICATION FORCED_IF_ASYNCHRONOUS" *)
+	logic [1:0] video_mode_restart_src = 2'b00;
+	always_ff @(posedge clk_12)
+		video_mode_restart_src <= {video_mode_restart_src[0], video_mode_restart};
+	wire video_reset = reset || video_mode_restart_src[1];
 
-vfb_profile_resolver crt_profiles (
-	.profile(crt_profile),
-	.fb_height(fb_height),
-	.off_dot_mode(status[30:28]),
-	.off_tonemapping(osd_off_tonemapping),
-	.off_phosphor_mode(status[56:55]),
-	.custom1_settings(crt_custom1_settings),
-	.custom2_settings(crt_custom2_settings),
-	.dot_mode(effective_dot_mode),
-	.tonemapping(effective_tonemapping),
-	.bloom_width(effective_bloom_width),
-	.bloom_curve(effective_bloom_curve),
-	.halo_filter(effective_halo_filter),
-	.halo_spread(effective_halo_spread),
-	.phosphor_mode(effective_phosphor_mode),
-	.color_space(effective_color_space),
-	.color_channels(effective_color_channels),
-	.slot_mask(effective_slot_mask),
-	.full_bypass(effective_full_bypass)
-);
+	wire [1:0] geometry_mode = mod_lunarbat         ? GEOM_LUNAR_BATTLE :
+	                           status[ST_GEOMETRIC] ? GEOM_EQUAL :
+	                           mod_gravitar         ? GEOM_GRAVITAR :
+	                                                  GEOM_BLACK_WIDOW;
 
-reg [11:0] h_total_reg = 12'd992;
-reg [11:0] v_total_reg = 12'd524;
-reg [11:0] hs_start_reg = 12'd720;
-reg [11:0] hs_end_reg = 12'd816;
-reg [11:0] vs_start_reg = 12'd490;
-reg [11:0] vs_end_reg = 12'd492;
+	atari_video video (
+		.clk_source(clk_12),
+		.clk_render(clk_125),
+		.video_reset(video_reset),
+		.init_reset(!pll_ready_src),
+		.allow_hdmi_lock(main_ready),
+		.display_timeout(display_timeout),
+		.display_retry_toggle(display_retry_toggle),
+		.direct_video(direct_video),
+		.forced_scandoubler(forced_scandoubler),
+		.hdmi_width(HDMI_WIDTH),
+		.hdmi_height(HDMI_HEIGHT),
+		.mode_120hz(applied_120hz),
+		.video_override(video_override),
+		.crt_vertical_position(status[CRT_VERTICAL_LSB +: 3]),
+		.crt_horizontal_position(status[CRT_HORIZONTAL_LSB +: 3]),
+		.aspect_ratio(status[ASPECT_LSB +: 2]),
+		.buffer_mode(status[BUFFER_MODE_LSB +: 2]),
+		.geometry_orientation(status[ORIENTATION_LSB +: 3]),
+		.geometry_zoom(status[ZOOM_LSB +: 2]),
+		.geometry_mode(geometry_mode),
+		.mod_bwidow(mod_bwidow),
+		.profile_settings(resolved_settings),
+		.effects_bypass(status[ST_BYPASS]),
+		.bloom_exp(status[BLOOM_EXP_LSB +: 2]),
+		.clk_avg(clk_12),
+		.source_tick(avg_source_tick),
+		.avg_x(avg_x),
+		.avg_y(avg_y),
+		.avg_color({1'b0, avg_rgb}),
+		.avg_z(final_z),
+		.avg_sample(raw_beam_on),
+		.avg_is_dot(avg_is_dot),
+		.frame_done(avg_halted),
+		.flash_level(8'd0),
+		.video_arx(VIDEO_ARX),
+		.video_ary(VIDEO_ARY),
+		.ce_pixel(CE_PIXEL),
+		.video_de(VGA_DE),
+		.video_r(raw_video_r),
+		.video_g(raw_video_g),
+		.video_b(raw_video_b),
+		.hsync(VGA_HS),
+		.vsync(VGA_VS),
+		.field(video_field),
+		.mode_supports_120hz(video_supports_120hz),
+		.profile_resolution(profile_resolution),
+		.auto_resolution(auto_resolution),
+		.auto_height_valid(auto_height_valid),
+		.fifo_high_water(fifo_full),
+		.video_mode_toggle(video_mode_toggle),
+		.video_freeze(video_freeze),
+		.mode_restart(video_mode_restart),
+		.ddram_clk(DDRAM_CLK),
+		.ddram_busy(DDRAM_BUSY),
+		.ddram_burst_count(DDRAM_BURSTCNT),
+		.ddram_address(DDRAM_ADDR),
+		.ddram_data_out(DDRAM_DOUT),
+		.ddram_data_ready(DDRAM_DOUT_READY),
+		.ddram_read(DDRAM_RD),
+		.ddram_data_in(DDRAM_DIN),
+		.ddram_byte_enable(DDRAM_BE),
+		.ddram_write(DDRAM_WE),
+		.sdram_data_in(SDRAM_DQ),
+		.sdram_data_out(sdram_data_out),
+		.sdram_data_oe(sdram_data_oe),
+		.sdram_cke(SDRAM_CKE),
+		.sdram_ncs(SDRAM_nCS),
+		.sdram_nras(SDRAM_nRAS),
+		.sdram_ncas(SDRAM_nCAS),
+		.sdram_nwe(SDRAM_nWE),
+		.sdram_dqm(sdram_dqm),
+		.sdram_address(SDRAM_A),
+		.sdram_bank(SDRAM_BA)
+	);
 
-reg is_1080p = 1'b0;
-reg is_480p  = 1'b1;
-reg is_240p  = 1'b0;
-
-reg signed [11:0] x_scaled;
-reg signed [11:0] y_scaled;
-wire signed [21:0] avg_x_ext = $signed(avg_x);
-wire signed [21:0] avg_y_ext = $signed(avg_y);
-
-reg [11:0] stable_height_meta = 12'd480;
-reg osd_120hz_meta;
-reg osd_120hz_vid = 0;
-reg fb_reset_vid = 1'b0;
-
-reg [11:0] fb_width_next;
-reg [11:0] fb_height_next;
-reg [11:0] x_center_next;
-reg [11:0] y_center_next;
-reg [12:0] auto_arx_next;
-reg [12:0] auto_ary_next;
-reg [11:0] h_total_next;
-reg [11:0] v_total_next;
-reg [11:0] hs_start_next;
-reg [11:0] hs_end_next;
-reg [11:0] vs_start_next;
-reg [11:0] vs_end_next;
-reg is_1080p_next;
-reg is_480p_next;
-reg is_240p_next;
-
-always @(*) begin
-	is_1080p_next = (stable_height_meta >= 12'd1080 &&
-	                 stable_height_meta < 12'd1400);
-	is_480p_next  = (stable_height_meta >= 12'd480 &&
-	                 stable_height_meta < 12'd720);
-	is_240p_next  = (stable_height_meta != 12'd0 &&
-	                 stable_height_meta < 12'd480);
-
-	if (is_1080p_next) begin
-		fb_width_next  = 12'd1472;
-		fb_height_next = 12'd1080;
-		x_center_next  = 12'd736;
-		y_center_next  = 12'd525;
-		auto_arx_next  = 13'h1000 | 13'd1472;
-		auto_ary_next  = 13'h1000 | 13'd1080;
-
-		h_total_next  = 12'd1851;
-		v_total_next  = 12'd1124;
-		hs_start_next = 12'd1600;
-		hs_end_next   = 12'd1688;
-		vs_start_next = 12'd1088;
-		vs_end_next   = 12'd1093;
-
-	end else if (is_240p_next) begin
-		fb_width_next  = 12'd640;
-		fb_height_next = 12'd240;
-		x_center_next  = 12'd320;
-		y_center_next  = 12'd119;
-		auto_arx_next  = 13'h1000 | 13'd640;
-		auto_ary_next  = 13'h1000 | 13'd240;
-
-		h_total_next  = 12'd993;
-		v_total_next  = 12'd261;
-		hs_start_next = 12'd720;
-		hs_end_next   = 12'd816;
-		vs_start_next = 12'd245;
-		vs_end_next   = 12'd248;
-
-	end else if (is_480p_next) begin
-		fb_width_next  = 12'd640;
-		fb_height_next = 12'd480;
-		x_center_next  = 12'd320;
-		y_center_next  = 12'd237;
-		auto_arx_next  = 13'h1000 | 13'd640;
-		auto_ary_next  = 13'h1000 | 13'd480;
-
-		h_total_next  = 12'd992;
-		v_total_next  = 12'd524;
-		hs_start_next = 12'd720;
-		hs_end_next   = 12'd816;
-		vs_start_next = 12'd490;
-		vs_end_next   = 12'd492;
-
-	end else begin
-		fb_width_next  = 12'd980;
-		fb_height_next = 12'd720;
-		x_center_next  = 12'd490;
-		y_center_next  = 12'd350;
-
-		if (stable_height_meta >= 12'd1440) begin
-			auto_arx_next = 13'h1000 | 13'd1960;
-			auto_ary_next = 13'h1000 | 13'd1440;
-		end else begin
-			auto_arx_next = 13'h1000 | 13'd980;
-			auto_ary_next = 13'h1000 | 13'd720;
-		end
-
-		h_total_next  = 12'd1388;
-		v_total_next  = 12'd749;
-		hs_start_next = 12'd1108;
-		hs_end_next   = 12'd1196;
-		vs_start_next = 12'd728;
-		vs_end_next   = 12'd733;
-	end
-end
-
-always @(posedge clk_125) begin
-	stable_height_meta <= STABLE_HEIGHT;
-
-	osd_120hz_meta <= STABLE_120HZ;
-	osd_120hz_vid  <= osd_120hz_meta;
-	fb_reset_vid   <= (stable_height_meta == 12'd0);
-
-	if (stable_height_meta != 12'd0) begin
-		fb_width     <= fb_width_next;
-		fb_height    <= fb_height_next;
-		x_center     <= x_center_next;
-		y_center     <= y_center_next;
-		auto_arx     <= auto_arx_next;
-		auto_ary     <= auto_ary_next;
-		h_total_reg  <= h_total_next;
-		v_total_reg  <= v_total_next;
-		hs_start_reg <= hs_start_next;
-		hs_end_reg   <= hs_end_next;
-		vs_start_reg <= vs_start_next;
-		vs_end_reg   <= vs_end_next;
-		is_1080p     <= is_1080p_next;
-		is_480p      <= is_480p_next;
-		is_240p      <= is_240p_next;
-	end
-end
-
-always @(*) begin
-	if (is_1080p) begin
-		x_scaled = ((avg_x_ext << 5) + (avg_x_ext << 4) + avg_x_ext) >>> 9;
-		y_scaled = ((avg_y_ext << 5) + (avg_y_ext << 2) + (avg_y_ext << 1) + avg_y_ext) >>> 9;
-	end else if (is_240p) begin
-		x_scaled = ((avg_x_ext << 5) + (avg_x_ext << 3) + (avg_x_ext << 1) + avg_x_ext) >>> 10;
-		y_scaled = ((avg_y_ext << 5) + (avg_y_ext << 1) + avg_y_ext) >>> 11;
-	end else if (is_480p) begin
-		x_scaled = ((avg_x_ext << 5) + (avg_x_ext << 3) + (avg_x_ext << 1) + avg_x_ext) >>> 10;
-		y_scaled = ((avg_y_ext << 5) + (avg_y_ext << 1) + avg_y_ext) >>> 10;
-	end else begin
-		x_scaled = ((avg_x_ext << 6) + avg_x_ext) >>> 10;
-		y_scaled = ((avg_y_ext << 4) - (avg_y_ext << 1) - avg_y_ext) >>> 8;
-	end
-end
-
-assign VIDEO_ARX = (ar == 2'd0) ? auto_arx :
-                   (ar == 2'd1) ? 13'd0 :
-                                  (13'h1000 | {1'b0, fb_width});
-assign VIDEO_ARY = (ar == 2'd0) ? auto_ary :
-                   (ar == 2'd1) ? 13'd0 :
-                                  (13'h1000 | {1'b0, fb_height});
-
-wire signed [11:0] new_x = x_center + x_scaled;
-wire signed [11:0] new_y = y_center - 12'sd1 - y_scaled;
-wire [10:0] final_x = new_x[10:0];
-wire [10:0] final_y = new_y[10:0];
-wire beam_in_bounds = (new_x[11:0] < ((is_1080p) ? 12'd1470 : fb_width)) && (new_y[11:0] < fb_height);
-
-wire x_match = ($signed(avg_x) >= 14'sd7678 && $signed(avg_x) <= 14'sd7682) ||
-               ($signed(avg_x) >= -14'sd7682 && $signed(avg_x) <= -14'sd7678);
-wire y_match = ($signed(avg_y) >= -14'sd8191 && $signed(avg_y) <= -14'sd8190);
-wire flash_trigger = x_match || y_match;
-wire is_flash = flash_trigger && avg_rgb == 3'd7 && (avg_z_raw == 8'd223) && !avg_is_dot && !avg_halted;
-wire hit_flash_active = is_flash;
-
-wire [2:0] actual_dot_mode;
-wire [2:0] auto_dot_mode = (fb_height >= 12'd1000) ? 3'd2 :
-                           (fb_height >= 12'd700)  ? 3'd1 :
-                                                       3'd0;
-assign actual_dot_mode = (effective_dot_mode == 3'd0) ? auto_dot_mode :
-                         (effective_dot_mode == 3'd1) ? 3'd0 :
-                         (effective_dot_mode == 3'd2) ? 3'd1 :
-                         (effective_dot_mode == 3'd3) ? 3'd2 :
-                                                         3'd0;
-
-wire rst_vid = reset | fb_reset_vid;
-
-reg [10:0] vfb_x_q = 11'd0;
-reg [10:0] vfb_y_q = 11'd0;
-reg [7:0]  vfb_z_q = 8'd0;
-reg [2:0]  vfb_rgb_q = 3'd0;
-reg        vfb_is_dot_q = 1'b0;
-reg        vfb_beam_on_q = 1'b0;
-reg        vfb_frame_done_q = 1'b0;
-reg [2:0]  vfb_dot_mode_q = 3'd0;
-
-always @(posedge clk_12) begin
-	if (rst_vid) begin
-		vfb_x_q <= 11'd0;
-		vfb_y_q <= 11'd0;
-		vfb_z_q <= 8'd0;
-		vfb_rgb_q <= 3'd0;
-		vfb_is_dot_q <= 1'b0;
-		vfb_beam_on_q <= 1'b0;
-		vfb_frame_done_q <= 1'b0;
-		vfb_dot_mode_q <= 3'd0;
-	end else begin
-		vfb_x_q <= final_x;
-		vfb_y_q <= final_y;
-		vfb_z_q <= final_z;
-		vfb_rgb_q <= avg_rgb;
-		vfb_is_dot_q <= avg_is_dot;
-		vfb_beam_on_q <= raw_beam_on && beam_in_bounds && !hit_flash_active;
-		vfb_frame_done_q <= avg_halted;
-		vfb_dot_mode_q <= actual_dot_mode;
-	end
-end
-
-reg [7:0] flash_param = 0;
-reg [3:0] flash_sub = 0;
-reg [16:0] flash_tick_cnt = 0;
-wire flash_tick = (flash_tick_cnt == 17'd99999);
-
-always @(posedge clk_12) begin
-	if (reset) begin
-		flash_param <= 0;
-		flash_sub <= 0;
-		flash_tick_cnt <= 0;
-	end else begin
-		flash_tick_cnt <= flash_tick ? 17'd0 : flash_tick_cnt + 17'd1;
-
-		if (flash_tick) begin
-			if (flash_param > 8'd2) flash_param <= flash_param - 8'd2;
-			else flash_param <= 0;
-		end else if (hit_flash_active) begin
-			flash_sub <= flash_sub + 1'b1;
-			if (flash_sub == 4'd12 && flash_param < 21) begin
-				flash_param <= flash_param + 1'b1;
-			end
-		end
-	end
-end
-
-reg [7:0] flash_param_s1 = 0, flash_param_s2 = 0;
-reg [7:0] flash_param_stable = 0;
-always @(posedge clk_125) begin
-	flash_param_s1 <= flash_param;
-	flash_param_s2 <= flash_param_s1;
-	if (flash_param_s1 == flash_param_s2) begin
-		flash_param_stable <= flash_param_s2;
-	end
-end
-
-wire [10:0] pre_vblank_line = fb_height[10:0] + 11'd2;
-reg [2:0] clk_div_cnt = 0;
-reg ce_pix = 0;
-reg [10:0] h_cnt = 0;
-reg [10:0] v_cnt = 0;
-
-always @(posedge clk_125) begin
-	if (rst_vid)                   ce_pix <= 1'b0;
-	else if (is_1080p)             ce_pix <= 1'b1;
-	else if (osd_120hz_vid)        ce_pix <= 1'b1;
-	else if (is_240p)              ce_pix <= (clk_div_cnt[2:0] == 0);
-	else if (is_480p)              ce_pix <= (clk_div_cnt[1:0] == 0);
-	else                           ce_pix <= clk_div_cnt[0];
-end
-
-wire h_end = (h_cnt >= h_total_reg[10:0]);
-wire v_end = (v_cnt >= v_total_reg[10:0]);
-
-always @(posedge clk_125) begin
-	if (rst_vid) begin
-		clk_div_cnt <= 3'd0;
-		h_cnt       <= h_total_reg[10:0];
-		v_cnt       <= pre_vblank_line;
-	end else begin
-		clk_div_cnt <= clk_div_cnt + 1'b1;
-		if (ce_pix) begin
-			if (h_end) begin
-				h_cnt <= 0;
-				if (v_end) v_cnt <= 0;
-				else v_cnt <= v_cnt + 1'd1;
-			end else begin
-				h_cnt <= h_cnt + 1'd1;
-			end
-		end
-	end
-end
-
-wire raw_hsync  = ~(h_cnt >= hs_start_reg[10:0] && h_cnt < hs_end_reg[10:0]);
-wire raw_vsync  = ~(v_cnt >= vs_start_reg[10:0] && v_cnt < vs_end_reg[10:0]);
-wire raw_hblank = (h_cnt >= fb_width[10:0]);
-wire raw_vblank = (v_cnt >= fb_height[10:0]);
-
-wire fifo_full_led;
-wire arbiter_reset_busy;
-vfb_top rasterizer (
-	.reset(rst_vid),
-	.video_timing_reset(rst_vid),
-	.clk_sys(clk_125),
-	.clk_12(clk_12),
-
-	.osd_bloom_width(effective_bloom_width),
-	.osd_bloom_curve(effective_bloom_curve),
-	.osd_halo_filter(effective_halo_filter),
-	.osd_phosphor_mode(effective_phosphor_mode),
-	.osd_halo_spread(effective_halo_spread),
-	.osd_color_space(effective_color_space),
-	.osd_color_channels(effective_color_channels),
-	.osd_slot_mask(effective_slot_mask),
-	.osd_full_bypass(effective_full_bypass),
-	.arbiter_reset_busy(arbiter_reset_busy),
-
-	.X_VECTOR(vfb_x_q),
-	.Y_VECTOR(vfb_y_q),
-	.Z_VECTOR(vfb_z_q),
-	.RGB(vfb_rgb_q),
-	.IS_DOT(vfb_is_dot_q),
-	.BEAM_ON(vfb_beam_on_q),
-
-	.FRAME_DONE(vfb_frame_done_q),
-	.BUFFER_MODE(status[40:39]),
-	.DOT_MODE(vfb_dot_mode_q),
-	.FIFO_FULL_LED(fifo_full_led),
-	.FLASH_PARAM(flash_param_stable),
-	.OSD_120HZ(STABLE_120HZ),
-
-	.DDRAM_CLK(DDRAM_CLK),
-	.DDRAM_BUSY(DDRAM_BUSY),
-	.DDRAM_BURSTCNT(DDRAM_BURSTCNT),
-	.DDRAM_ADDR(DDRAM_ADDR),
-	.DDRAM_DOUT(DDRAM_DOUT),
-	.DDRAM_DOUT_READY(DDRAM_DOUT_READY),
-	.DDRAM_RD(DDRAM_RD),
-	.DDRAM_DIN(DDRAM_DIN),
-	.DDRAM_BE(DDRAM_BE),
-	.DDRAM_WE(DDRAM_WE),
-
-	.SDRAM_DQ_IN(SDRAM_DQ),
-	.SDRAM_DQ_OUT(sdram_dq_out),
-	.SDRAM_DQ_OE(sdram_dq_oe),
-	.SDRAM_CKE(SDRAM_CKE),
-	.SDRAM_nCS(SDRAM_nCS),
-	.SDRAM_nRAS(SDRAM_nRAS),
-	.SDRAM_nCAS(SDRAM_nCAS),
-	.SDRAM_nWE(SDRAM_nWE),
-	.SDRAM_DQM(sdram_dqm),
-	.SDRAM_A(SDRAM_A),
-	.SDRAM_BA(SDRAM_BA),
-
-	.RENDER_WIDTH(fb_width),
-	.RENDER_HEIGHT(fb_height),
-
-	.VGA_R(VGA_R),
-	.VGA_G(VGA_G),
-	.VGA_B(VGA_B),
-	.VGA_HS(hs),
-	.VGA_VS(vs),
-	.VGA_HBLANK(hblank),
-	.VGA_VBLANK(vblank),
-
-	.h_cnt(h_cnt),
-	.v_cnt(v_cnt),
-	.ce_pix(ce_pix),
-	.hsync(raw_hsync),
-	.vsync(raw_vsync),
-	.hblank(raw_hblank),
-	.vblank(raw_vblank)
-);
-
-assign CE_PIXEL = ce_pix;
-assign core_led = {fifo_full_led, 1'b0, 1'b0};
-
-
-// Hiscore support
-
-hiscore #(
-	.HS_ADDRESSWIDTH(12),
-	.CFG_ADDRESSWIDTH(3),
-	.CFG_LENGTHWIDTH(2)
-) hi (
-	.*,
+bwidow_nvram nvram (
 	.clk(clk_12),
-	.paused(pause_cpu),
-	.autosave(status[27]),
-	.ram_address(hs_address),
-	.data_from_ram(hs_data_out),
-	.data_to_ram(hs_data_in),
-	.data_from_hps(ioctl_dout),
-	.data_to_hps(ioctl_din),
-	.ram_write(hs_write_enable),
-	.ram_intent_read(hs_access_read),
-	.ram_intent_write(hs_access_write),
-	.pause_cpu(hs_pause),
-	.configured(hs_configured)
+	.page_write(save_page_write),
+	.page_addr(save_page_addr),
+	.write_zero(save_write_zero),
+	.cpu_pc(save_cpu_pc),
+	.cpu_acc(save_cpu_acc),
+	.ram_addr(save_ram_addr),
+	.ram_data(save_ram_data),
+	.ram_swap(save_ram_swap),
+	.earom_reset(earom_reset),
+	.earom_addr(earom_addr),
+	.earom_din(earom_din),
+	.earom_wr(earom_wr),
+	.earom_ctrl_wr(earom_ctrl_wr),
+	.earom_dout(earom_dout),
+	.save_busy(earom_busy),
+	.autosave(nvram_menu && !status[ST_AUTOSAVE_OFF]),
+	.save_request(save_nvram),
+	.clear_request(clear_nvram),
+	.ioctl_download(ioctl_download),
+	.ioctl_upload(ioctl_upload),
+	.ioctl_index(ioctl_index),
+	.ioctl_addr(ioctl_addr),
+	.ioctl_wr(ioctl_wr),
+	.ioctl_rd(ioctl_rd),
+	.ioctl_dout(ioctl_dout),
+	.ioctl_din(ioctl_din),
+	.ioctl_upload_req(ioctl_upload_req),
+	.ioctl_wait(ioctl_wait),
+	.loading(nvram_loading)
 );
 
 endmodule

@@ -1,6 +1,10 @@
 -- ****
 -- T65(b) core. In an effort to merge and maintain bug fixes ....
 --
+-- MiSTer changes from Space Duel (Videodr0me, 2026)
+--   Taken NMOS branches expose the fall-through address before the target.
+--   RDY stalls affect forward and backward page crossings differently.
+--
 -- Ver 315 SzGy April 2020
 --   Reduced the IRQ detection delay when RDY is not asserted (NMI?)
 --   Undocumented opcodes behavior change during not RDY and page boundary crossing (VICE tests - cpu/sha, cpu/shs, cpu/shxy)
@@ -102,7 +106,7 @@
 -- Limitations:
 --   65C02 and 65C816 modes are incomplete (and definitely untested after all 6502 undoc fixes)
 --      65C02 supported : inc, dec, phx, plx, phy, ply
---      65D02 missing : bra, ora, lda, cmp, sbc, tsb*2, trb*2, stz*2, bit*2, wai, stp, jmp, bbr*8, bbs*8
+--      65C02 missing : bra, ora, lda, cmp, sbc, tsb*2, trb*2, stz*2, bit*2, wai, stp, jmp, bbr*8, bbs*8
 --   Some interface signals behave incorrect
 --   NMI interrupt handling not nice, needs further rework (to cycle-based encoding).
 --
@@ -168,7 +172,7 @@ architecture rtl of T65 is
   -- Registers
   signal ABC, X, Y          : std_logic_vector(15 downto 0);
   signal P, AD, DL          : std_logic_vector(7 downto 0) :=  x"00";
-  signal PwithB             : std_logic_vector(7 downto 0);--ML:New way to push P with correct B state to stack
+  signal PwithB             : std_logic_vector(7 downto 0);
   signal BAH                : std_logic_vector(7 downto 0);
   signal BAL                : std_logic_vector(8 downto 0);
   signal PBR                : std_logic_vector(7 downto 0);
@@ -190,6 +194,7 @@ architecture rtl of T65 is
   signal Write_Data_r       : T_Write_Data;
   signal Set_Addr_To_r      : T_Set_Addr_To;
   signal PCAdder            : unsigned(8 downto 0);
+  signal PCAddress          : unsigned(15 downto 0);
 
   signal RstCycle           : std_logic;
   signal IRQCycle           : std_logic;
@@ -252,7 +257,7 @@ architecture rtl of T65 is
 begin
   NMI_ack <= NMIAct;
 
-  -- gate Rdy with read/write to make an "OK, it's really OK to stop the processor 
+  -- Only read cycles can be stalled by Rdy.
   really_rdy <= Rdy or not(WRn_i);
   Sync <= '1' when MCycle = "000" else '0';
   EF <= EF_i;
@@ -431,7 +436,7 @@ begin
             when "10" =>
               PC <= unsigned(DI & DL);
             when "11" =>
-              if PCAdder(8) = '1' then
+              if PCAdder(8) = '1' and Mode_r /= "00" then
                 if DL(7) = '0' then
                   PC(15 downto 8) <= PC(15 downto 8) + 1;
                 else
@@ -442,6 +447,18 @@ begin
             when others => null;
           end case;
         end if;
+        -- During RDY, NMOS forward crossings correct the address once; backward
+        -- crossings hold the old page. rdy_mod marks subsequent held cycles.
+        if Mode_r = "00" and IR(4 downto 0) = "10000" and
+           MCycle = "011" then
+          if DL(7) = '0' then
+            if rdy_mod = '0' then
+              PC(15 downto 8) <= PC(15 downto 8) + 1;
+            end if;
+          elsif really_rdy = '1' then
+            PC(15 downto 8) <= PC(15 downto 8) - 1;
+          end if;
+        end if;
       end if;
     end if;
   end process;
@@ -450,7 +467,7 @@ begin
          else "0" & PC(7 downto 0);
 
   process (Res_n_i, Clk)
-    variable tmpP:std_logic_vector(7 downto 0);--Lets try to handle loading P at mcycle=0 and set/clk flags at same cycle
+    variable tmpP:std_logic_vector(7 downto 0);
   begin
     if Res_n_i = '0' then
       P <= x"00"; -- ensure we have nothing set on reset
@@ -508,7 +525,7 @@ begin
           end if;
           tmpP(Flag_1) := '1';
 
-          P<=tmpP;--new way
+          P<=tmpP;
 
         end if;
 
@@ -546,7 +563,6 @@ begin
           BusA_r <= BusA;
           BusB <= DI;
 
-          -- not really nice, but no better way found yet !
           if Set_Addr_To_r = Set_Addr_To_PBR or Set_Addr_To_r = Set_Addr_To_ZPG then
             BusB_r <= std_logic_vector(unsigned(DI(7 downto 0)) + 1); -- required for SHA
           end if;
@@ -573,7 +589,6 @@ begin
           when others =>
           end case;
 
-          -- modified to use Y register as well
           if ADAdd = '1' then
             if (AddY = '1') then
               AD <= std_logic_vector(unsigned(AD) + unsigned(Y(7 downto 0)));
@@ -631,19 +646,22 @@ begin
       std_logic_vector(S(7 downto 0))       when Set_BusA_To_S,
       P                                     when Set_BusA_To_P,
       ABC(7 downto 0) and DI                when Set_BusA_To_DA,
-      (ABC(7 downto 0) or x"ee") and DI     when Set_BusA_To_DAO,--ee for OAL instruction. constant may be different on other platforms.TODO:Move to generics
-      (ABC(7 downto 0) or x"ee") and DI and X(7 downto 0)    when Set_BusA_To_DAX,--XAA, ee for OAL instruction. constant may be different on other platforms.TODO:Move to generics
+      (ABC(7 downto 0) or x"ee") and DI     when Set_BusA_To_DAO, -- OAL uses a fixed $EE mask in this model.
+      (ABC(7 downto 0) or x"ee") and DI and X(7 downto 0)    when Set_BusA_To_DAX, -- XAA uses a fixed $EE mask in this model.
       ABC(7 downto 0) and X(7 downto 0)     when Set_BusA_To_AAX,--SAX, SHA
-      (others => '-')                       when Set_BusA_To_DONTCARE;--Can probably remove this
+      (others => '-')                       when Set_BusA_To_DONTCARE;
+
+  -- NMOS branches expose the fall-through address before adding the offset.
+  PCAddress <= PC when Mode_r = "00" else PC(15 downto 8) & PCAdder(7 downto 0);
 
   with Set_Addr_To_r select
     A <=
       "0000000000000001" & std_logic_vector(S(7 downto 0))                            when Set_Addr_To_SP,
       DBR & "00000000" & AD                                                           when Set_Addr_To_ZPG,
       "00000000" & BAH & BAL(7 downto 0)                                              when Set_Addr_To_BA,
-      PBR & std_logic_vector(PC(15 downto 8)) & std_logic_vector(PCAdder(7 downto 0)) when Set_Addr_To_PBR;
+      PBR & std_logic_vector(PCAddress)                                          when Set_Addr_To_PBR;
 
-  -- This is the P that gets pushed on stack with correct B flag. I'm not sure if NMI also clears B, but I guess it does.
+  -- Clear B in the status byte pushed for IRQ or NMI.
   PwithB<=(P and x"ef") when (IRQCycle='1' or NMICycle='1') else P;
 
   DO <= DO_r;
@@ -659,10 +677,10 @@ begin
       std_logic_vector(PC(7 downto 0))    when Write_Data_PCL,
       std_logic_vector(PC(15 downto 8))   when Write_Data_PCH,
       ABC(7 downto 0) and X(7 downto 0)   when Write_Data_AX,
-      ABC(7 downto 0) and X(7 downto 0) and BusB_r(7 downto 0) when Write_Data_AXB, -- no better way found yet...
-      X(7 downto 0) and BusB_r(7 downto 0) when Write_Data_XB, -- no better way found yet...
-      Y(7 downto 0) and BusB_r(7 downto 0) when Write_Data_YB, -- no better way found yet...
-      (others=>'-')                       when Write_Data_DONTCARE;--Can probably remove this
+      ABC(7 downto 0) and X(7 downto 0) and BusB_r(7 downto 0) when Write_Data_AXB,
+      X(7 downto 0) and BusB_r(7 downto 0) when Write_Data_XB,
+      Y(7 downto 0) and BusB_r(7 downto 0) when Write_Data_YB,
+      (others=>'-')                       when Write_Data_DONTCARE;
 
 
 -------------------------------------------------------------------------

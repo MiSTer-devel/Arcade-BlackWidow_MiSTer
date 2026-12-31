@@ -1,73 +1,85 @@
 // ============================================================================
-// Framebuffer readout and phosphor-decay stage.
-// written 2026 by Videodr0me
-// Operates in the 125 MHz video/core clock domain.
-// Fetches tile rows via burst read, unpacks them to linear pixels, and
-// applies configured phosphor decay plus the hit-flash background.
+// Framebuffer readout and Atari display conversion.
+// Copyright (C) 2026 Videodr0me
+// SPDX-License-Identifier: GPL-3.0-or-later
 // ============================================================================
 
-module vfb_readout #(
-	parameter TILE_SIZE = 8,
-	parameter MAX_BURST_TILES = 15
-) (
-	input  logic clk_sys, // 125 MHz video/core clock
-	input  logic reset,
+`default_nettype none
 
-	// DDRAM arbiter interface
+module vfb_readout #(
+	parameter MAX_BURST_TILES = 7
+) (
+	input  wire  clk_sys,
+	input  wire  reset,
+
+	// DDRAM read interface
 	output logic        readout_ready,
-	input  logic        readout_grant,
+	input  wire         readout_grant,
 	output logic [15:0] readout_tile_id,
-	output logic [8:0]  readout_burstcnt,
-	input  logic [63:0] readout_data,
-	input  logic        readout_data_valid,
+	output logic [7:0]  readout_burstcnt,
+	input  wire  [63:0] readout_data,
+	input  wire         readout_data_valid,
 
 	output logic        vbl_swap_req,
+	input  wire         frame_start_req,
+	output wire         readout_hold,
 
-	// VGA Interface (125 MHz domain, enable = ce_pix)
-	output logic [7:0]  VGA_R,
-	output logic [7:0]  VGA_G,
-	output logic [7:0]  VGA_B,
+	// Video output
+	output logic [15:0] CANONICAL_PIXEL,
+	output logic [23:0] VISIBLE_RGB,
 	output logic        VGA_HS,
 	output logic        VGA_VS,
 	output logic        VGA_HBLANK,
 	output logic        VGA_VBLANK,
 
-	input  logic [10:0] h_cnt,
-	input  logic [10:0] v_cnt,
-	input  logic        ce_pix,
-	input  logic        hsync,
-	input  logic        vsync,
-	input  logic        hblank,
-	input  logic        vblank,
+	input  wire  [10:0] h_cnt,
+	input  wire  [10:0] v_cnt,
+	input  wire         ce_pix,
+	input  wire         hsync,
+	input  wire         vsync,
+	input  wire         hblank,
+	input  wire         vblank,
 
-	input  logic [23:0] FLASH_PARAM,
-	input  logic [11:0] RENDER_WIDTH,
-	input  logic [11:0] RENDER_HEIGHT,
+	input  wire  [11:0] RENDER_WIDTH,
+	input  wire  [11:0] RENDER_HEIGHT,
 
-	input  logic [3:0]  draw_idx,           // Phosphor persistence draw index
-	input  logic [63:0] phosphor_age_map,   // 16 packed physical-age entries
-	input  logic [1:0]  osd_phosphor_mode,  // 0=Off, 1=LUT A, 2=LUT B, 3=LUT C
+	input wire [1:0] intra_frame_mode,
+	input wire [3:0] draw_idx,
+	input wire [63:0] phosphor_age_map,
+	input wire display_is_composed, expand_highlights,
+	input wire [7:0] flash_level,
 
-	output logic [15:0] display_tile_query,
-	input  logic        display_tile_dirty
+	output logic [vfb_layout_pkg::VFB_TILEMAP_ADDR_W-1:0] display_tile_addr,
+	input  wire                                           display_tile_dirty
 );
+	import vfb_layout_pkg::*;
 
-	// Two rolling tile-row buffers, for 184 active tiles plus one
-	// blanking guard tile. The row is split into 2K and 1K banks.
-	localparam ROW_TILES = 185;
-	localparam ROW_LOW_WORDS = 2048;
+	initial begin
+		if (MAX_BURST_TILES < 1 || MAX_BURST_TILES > 7)
+			$error("vfb_readout MAX_BURST_TILES must be between 1 and 7");
+	end
+
+	// Each row buffer holds the active tiles plus one guard tile for blanking.
+	// Split the row between 2K and 1K word banks.
+	localparam ROW_TILES      = vfb_tile_columns(12'(VFB_MAX_ACTIVE_WIDTH)) + 1;
+	localparam ROW_LOW_WORDS  = 2048;
 	localparam ROW_HIGH_WORDS = 1024;
+	logic [11:0] render_width_q  = 12'd720;
+	logic [11:0] render_height_q = 12'd480;
+
+	always_ff @(posedge clk_sys) begin
+		render_width_q  <= RENDER_WIDTH;
+		render_height_q <= RENDER_HEIGHT;
+	end
 
 	(* ramstyle = "M10K" *) logic [63:0] buffer_0_low [0:ROW_LOW_WORDS-1];
 	(* ramstyle = "M10K" *) logic [63:0] buffer_0_high [0:ROW_HIGH_WORDS-1];
 	(* ramstyle = "M10K" *) logic [63:0] buffer_1_low [0:ROW_LOW_WORDS-1];
 	(* ramstyle = "M10K" *) logic [63:0] buffer_1_high [0:ROW_HIGH_WORDS-1];
 
-	// buf_state indicates which buffer contains the current tile row being displayed.
 	logic buf_state;
 
-	// Registered timing inputs feed the tile-buffer address and line-edge logic.
-	// This adds one pixel of display latency.
+	// Register timing before tile addressing and edge detection.
 	logic [10:0] h_cnt_r, v_cnt_r;
 	logic        hsync_r, vsync_r, hblank_r, vblank_r;
 	always_ff @(posedge clk_sys) begin
@@ -76,8 +88,8 @@ module vfb_readout #(
 			// from a known blank state.
 			h_cnt_r  <= 0;
 			v_cnt_r  <= 0;
-			hsync_r  <= 0;
-			vsync_r  <= 0;
+			hsync_r  <= 1'b1;
+			vsync_r  <= 1'b1;
 			hblank_r <= 1;
 			vblank_r <= 1;
 		end else begin
@@ -90,16 +102,16 @@ module vfb_readout #(
 		end
 	end
 
-	// Edge detection and Frame Sync
+	// Detect line and VBLANK edges.
 	logic [10:0] prev_h_cnt;
 	logic        prev_hblank_r;
-	logic start_prefetch_row0;
-	logic advance_row;
-	logic [7:0] advance_fetch_y;
+	logic        advance_row;
+	logic [7:0]  advance_fetch_y;
 
 	typedef enum logic [2:0] {
 		IDLE,
 		SCAN_WAIT,
+		SCAN_CAPTURE,
 		SCAN_DECIDE,
 		ZERO_DATA,
 		BURST_REQ,
@@ -108,38 +120,41 @@ module vfb_readout #(
 	} fetch_state_t;
 	fetch_state_t fetch_state = IDLE;
 
+	// Keep the tilemap and DDR base aligned until the arbiter latches the burst.
+	// Local zero fill and returning data no longer depend on the display selection.
+	assign readout_hold = !frame_start_req && (fetch_state != IDLE) &&
+	                      (fetch_state != ZERO_DATA) && (fetch_state != BURST_DATA);
+
 	always_ff @(posedge clk_sys) begin
 		if (reset) begin
-			prev_h_cnt <= 0;
-			prev_hblank_r <= 1;
-			start_prefetch_row0 <= 0;
-			advance_row <= 0;
+			prev_h_cnt      <= 0;
+			prev_hblank_r   <= 1;
+			advance_row     <= 0;
 			advance_fetch_y <= 0;
-			vbl_swap_req <= 0;
+			vbl_swap_req    <= 0;
 		end else begin
-			prev_h_cnt <= h_cnt_r;
+			prev_h_cnt    <= h_cnt_r;
 			prev_hblank_r <= hblank_r;
 
-			start_prefetch_row0 <= 0;
-			advance_row <= 0;
-			vbl_swap_req <= 0;
+			advance_row   <= 0;
+			vbl_swap_req  <= 0;
 
-			// Detect when h_cnt becomes 0 (start of a new line)
+			// Start a new output line.
 			if (h_cnt_r == 0 && prev_h_cnt != 0) begin
-				if (v_cnt_r == RENDER_HEIGHT) begin
-					// VBLANK starts: prefetch row 0.
-					start_prefetch_row0 <= 1;
+				if (v_cnt_r == render_height_q) begin
+					// VBLANK starts: request a display-buffer handoff.
 					vbl_swap_req <= 1;
 				end
 			end
 
-			// Switch to the next prepared tile row during the blanking part of
-			// local line 7.
+			// At horizontal blank on the last line of each eight-line tile row,
+			// switch banks only if the next row is complete.
+			// If the fetch is late, repeat the current eight lines to avoid a black stripe
+			// through the picture or a partially written row.
 			if (!prev_hblank_r && hblank_r) begin
-				if ((v_cnt_r + 11'd1) < RENDER_HEIGHT &&
-				    v_cnt_r[2:0] == 3'd7) begin
+				if ((v_cnt_r + 11'd1) < render_height_q && v_cnt_r[2:0] == 3'd7) begin
 					if (fetch_state == IDLE) begin
-						advance_row <= 1;
+						advance_row     <= 1;
 						advance_fetch_y <= v_cnt_r[10:3] + 8'd2;
 					end
 				end
@@ -147,32 +162,36 @@ module vfb_readout #(
 		end
 	end
 
-	// Buffer Filling State Machine
-
-	// Registered tile-grid dimensions used by the fetch FSM. These change only
-	// on video mode switches.
+	// Tile-grid dimensions change only with the video mode.
 	logic [8:0] render_tile_cols;  // ceil(RENDER_WIDTH / 8)
 	logic [8:0] render_tile_rows;  // ceil(RENDER_HEIGHT / 8)
+	logic [8:0] render_last_tile_col;
+	wire  [8:0] tile_cols_next = vfb_tile_columns(render_width_q);
 	always_ff @(posedge clk_sys) begin
-		render_tile_cols <= 9'(((RENDER_WIDTH  + 12'd7) >> 3));
-		render_tile_rows <= 9'(((RENDER_HEIGHT + 12'd7) >> 3));
+		render_tile_cols <= tile_cols_next;
+		render_tile_rows <= vfb_tile_rows(render_height_q);
+		// Keep the row-end threshold aligned with the same width sample.
+		render_last_tile_col <= (tile_cols_next == 0) ? 9'd0 : tile_cols_next - 9'd1;
 	end
 
-	logic [7:0] fetch_tile_x;
-	logic [7:0] target_fetch_y;
-	logic       row0_prefetch_active;
+	logic [7:0]                    fetch_tile_x;
+	logic [7:0]                    target_fetch_y;
+	(* preserve, dont_merge *)
+	logic [VFB_TILEMAP_ADDR_W-1:0] fetch_tile_addr;
+	logic                          row0_prefetch_active;
+	logic                          scan_tile_dirty = 1'b0;
 
 	logic [7:0] run_start_x;
-	logic [4:0] run_length;     // Up to 16
-	logic [4:0] zero_word_cnt;  // 0 to 15 for inline zeroing
-	logic [8:0] burst_beat_cnt; // Up to 256 for BURST_DATA
+	logic [4:0] run_length;      // Tile count, up to MAX_BURST_TILES.
+	logic [3:0] zero_word_cnt;   // 0 to 15 for inline zeroing
+	logic [8:0] burst_beat_cnt;  // Zero-based beat index within the burst.
 
-	assign display_tile_query = {target_fetch_y, fetch_tile_x};
+	assign display_tile_addr = fetch_tile_addr;
 
-	wire row_end = ({4'd0, fetch_tile_x} + 12'd1 >= {3'd0, render_tile_cols});
+	wire row_end  = ({1'b0, fetch_tile_x} >= render_last_tile_col);
 	wire row_done = ({4'd0, fetch_tile_x} >= {3'd0, render_tile_cols});
 
-	// Pipelined BRAM Write Registers
+	// Row-buffer write pipeline.
 	logic        bram_we_r;
 	logic        bram_buf_r;
 	logic [11:0] bram_addr_r;
@@ -180,151 +199,137 @@ module vfb_readout #(
 
 	always_ff @(posedge clk_sys) begin
 		if (reset) begin
-			fetch_state <= IDLE;
-			readout_ready <= 0;
-			buf_state <= 0;
-			bram_we_r <= 0;
-			row0_prefetch_active <= 0;
+			fetch_state          <= IDLE;
+			readout_ready        <=    0;
+			buf_state            <=    0;
+			bram_we_r            <=    0;
+			fetch_tile_addr      <=    0;
+			row0_prefetch_active <=    0;
+			scan_tile_dirty      <= 1'b0;
 		end else begin
-			// Force unconditional resync on VBLANK. If the readout module was
-			// temporarily starved by arbiter congestion, it drops the current
-			// fetch and realigns to row 0.
-			if (start_prefetch_row0) begin
-				buf_state <= 0; // Reset rolling buffer
-				target_fetch_y <= 0;
-				fetch_tile_x <= 0;
-				run_length <= 0;
-				fetch_state <= SCAN_WAIT;
-				readout_ready <= 0; // Abort any pending grants
+			// Restart prefetch at row zero after reset or at vertical blanking.
+			// A mid-frame EOF handoff keeps the current scan position.
+			if (frame_start_req) begin
+				buf_state            <= 0;
+				target_fetch_y       <= 0;
+				fetch_tile_x         <= 0;
+				fetch_tile_addr      <= 0;
+				run_length           <= 0;
+				fetch_state          <= SCAN_WAIT;
+				readout_ready        <= 0;
 				row0_prefetch_active <= 1;
 			end else begin
+				logic finish_row;
+				finish_row = 1'b0;
 				case (fetch_state)
 					IDLE: begin
 						if (advance_row) begin
-							buf_state <= ~buf_state;
+							buf_state      <= ~buf_state;
 							target_fetch_y <= advance_fetch_y;
-							// Only fetch if the row after the prepared display
-							// row is within render height.
+							// Fetch only if the following row is visible.
 							if ({1'b0, advance_fetch_y} < render_tile_rows) begin
-								fetch_tile_x <= 0;
-								run_length <= 0;
-								fetch_state <= SCAN_WAIT;
+								fetch_tile_x    <= 0;
+								fetch_tile_addr <= vfb_tile_row_addr(advance_fetch_y);
+								run_length      <= 0;
+								fetch_state     <= SCAN_WAIT;
 							end
 						end
 					end
 
-				SCAN_WAIT: begin
-					// Wait one cycle for the synchronous tilemap query.
-					fetch_state <= SCAN_DECIDE;
-				end
+					SCAN_WAIT: begin
+						// Wait one cycle for the synchronous tilemap query.
+						fetch_state <= SCAN_CAPTURE;
+					end
 
-				SCAN_DECIDE: begin
-					if (display_tile_dirty) begin
-						if (run_length == 0) run_start_x <= fetch_tile_x;
+					SCAN_CAPTURE: begin
+						scan_tile_dirty <= display_tile_dirty;
+						fetch_state     <= SCAN_DECIDE;
+					end
 
-						if (row_end) begin
-							// End of row: burst the run including this tile
-							run_length <= run_length + 5'd1;
-							fetch_tile_x <= fetch_tile_x + 8'd1;
-							fetch_state <= BURST_REQ;
-						end else if (run_length + 5'd1 == MAX_BURST_TILES[4:0]) begin
-							// Max burst limit reached
-							run_length <= run_length + 5'd1;
-							fetch_tile_x <= fetch_tile_x + 8'd1;
+					SCAN_DECIDE: begin
+						if (scan_tile_dirty) begin
+							if (run_length == 0) run_start_x <= fetch_tile_x;
+							run_length      <= run_length + 5'd1;
+							fetch_tile_x    <= fetch_tile_x + 8'd1;
+							fetch_tile_addr <= fetch_tile_addr + 1'd1;
+							if (row_end || run_length + 5'd1 == MAX_BURST_TILES[4:0])
+								fetch_state <= BURST_REQ;
+							else
+								fetch_state <= SCAN_WAIT;
+						end else if (run_length > 0) begin
+							// Request the pending dirty run before checking this clean tile again.
 							fetch_state <= BURST_REQ;
 						end else begin
-							// Continue scanning
-							run_length <= run_length + 5'd1;
-							fetch_tile_x <= fetch_tile_x + 8'd1;
-							fetch_state <= SCAN_WAIT;
-						end
-					end else begin
-						// Clean tile found
-						if (run_length > 0) begin
-							// We have an active run of dirty tiles. We must burst them first.
-							// Do NOT advance fetch_tile_x so we evaluate this clean tile again.
-							fetch_state <= BURST_REQ;
-						end else begin
-							// No active run. Zero this clean tile inline.
+							// No dirty run is pending; clear the clean tile locally.
 							zero_word_cnt <= 0;
-							fetch_state <= ZERO_DATA;
+							fetch_state   <= ZERO_DATA;
 						end
 					end
-				end
 
-				ZERO_DATA: begin
-					if (zero_word_cnt == 5'd15) begin
-						if (row_end) begin
-							if (row0_prefetch_active) begin
-								row0_prefetch_active <= 0;
-								buf_state <= ~buf_state;
-								target_fetch_y <= 8'd1;
-								if (render_tile_rows > 9'd1) begin
-									fetch_tile_x <= 0;
-									run_length <= 0;
-									fetch_state <= SCAN_WAIT;
-								end else begin
-									fetch_state <= IDLE;
-								end
+					ZERO_DATA: begin
+						if (zero_word_cnt == 4'd15) begin
+							if (row_end) begin
+								finish_row = 1'b1;
 							end else begin
-								fetch_state <= IDLE;
+								fetch_tile_x    <= fetch_tile_x + 8'd1;
+								fetch_tile_addr <= fetch_tile_addr + 1'd1;
+								fetch_state     <= SCAN_WAIT;
 							end
 						end else begin
-							fetch_tile_x <= fetch_tile_x + 8'd1;
-							fetch_state <= SCAN_WAIT;
+							zero_word_cnt <= zero_word_cnt + 4'd1;
+						end
+					end
+
+					BURST_REQ: begin
+						readout_ready    <= 1;
+						readout_tile_id  <= {target_fetch_y, run_start_x};
+						readout_burstcnt <= {run_length[3:0], 4'b0000}; // 16 beats per tile
+						burst_beat_cnt   <= 0;
+						fetch_state      <= BURST_WAIT;
+					end
+
+					BURST_WAIT: begin
+						if (readout_grant) begin
+							readout_ready <= 0;
+							fetch_state   <= BURST_DATA;
+						end
+					end
+
+					BURST_DATA: begin
+						if (readout_data_valid) begin
+							if (burst_beat_cnt + 9'd1 == {1'b0, readout_burstcnt}) begin
+								run_length <= 0;
+								if (row_done) begin
+									finish_row = 1'b1;
+								end else begin
+									fetch_state <= SCAN_WAIT;
+								end
+							end else begin
+								burst_beat_cnt <= burst_beat_cnt + 9'd1;
+							end
+						end
+					end
+				endcase
+
+				if (finish_row) begin
+					if (row0_prefetch_active) begin
+						row0_prefetch_active <= 0;
+						buf_state            <= ~buf_state;
+						target_fetch_y       <= 8'd1;
+						if (render_tile_rows > 9'd1) begin
+							fetch_tile_x    <= 0;
+							fetch_tile_addr <= vfb_tile_row_addr(8'd1);
+							fetch_state     <= SCAN_WAIT;
+						end else begin
+							fetch_state <= IDLE;
 						end
 					end else begin
-						zero_word_cnt <= zero_word_cnt + 5'd1;
+						fetch_state <= IDLE;
 					end
 				end
-
-				BURST_REQ: begin
-					readout_ready <= 1;
-					readout_tile_id <= {target_fetch_y, run_start_x};
-					readout_burstcnt <= {4'd0, run_length} << 4; // run_length * 16
-					burst_beat_cnt <= 0;
-					fetch_state <= BURST_WAIT;
-				end
-
-				BURST_WAIT: begin
-					if (readout_grant) begin
-						readout_ready <= 0;
-						fetch_state <= BURST_DATA;
-					end
-				end
-
-				BURST_DATA: begin
-					if (readout_data_valid) begin
-						if (burst_beat_cnt + 9'd1 == readout_burstcnt) begin
-							run_length <= 0;
-							// If we hit the end of the row, go to IDLE
-							if (row_done) begin
-								if (row0_prefetch_active) begin
-									row0_prefetch_active <= 0;
-									buf_state <= ~buf_state;
-									target_fetch_y <= 8'd1;
-									if (render_tile_rows > 9'd1) begin
-										fetch_tile_x <= 0;
-										run_length <= 0;
-										fetch_state <= SCAN_WAIT;
-									end else begin
-										fetch_state <= IDLE;
-									end
-								end else begin
-									fetch_state <= IDLE;
-								end
-							end else begin
-								fetch_state <= SCAN_WAIT;
-							end
-						end else begin
-							burst_beat_cnt <= burst_beat_cnt + 9'd1;
-						end
-					end
-				end
-				endcase
 			end
 
-			// Pipelined BRAM writes
+			// Write the prepared row-buffer word.
 			bram_we_r <= 0;
 			if (fetch_state == BURST_DATA && readout_data_valid) begin
 				bram_we_r   <= 1;
@@ -334,7 +339,7 @@ module vfb_readout #(
 			end else if (fetch_state == ZERO_DATA) begin
 				bram_we_r   <= 1;
 				bram_buf_r  <= ~buf_state;
-				bram_addr_r <= {fetch_tile_x, zero_word_cnt[3:0]};
+				bram_addr_r <= {fetch_tile_x, zero_word_cnt};
 				bram_data_r <= 64'd0;
 			end
 
@@ -354,64 +359,54 @@ module vfb_readout #(
 		end
 	end
 
-	// Unpacker & Sync Pipeline
+	// Convert tile words back to pixels. Canonical data, sync, and blanking
+	// follow the row-read, color conversion and alignment stages.
+	localparam READ_ADVANCE = 11;
+	localparam SYNC_TAP     = READ_ADVANCE - 2;
 
-	// Delay pipeline for VGA syncs.
-	//
-	// Pixel path is six ce_pix edges from raw h_cnt/v_cnt to the registered
-	// VGA RGB packet:
-	//   input register -> M10K read -> word mux -> pixel extract
-	//   -> decode/LUT register -> final intensity register -> output register.
-	//
-	// Sync/blank take the same effective six-edge path. The final output stage
-	// samples the pre-output pipe tap and registers RGB plus sync/blank together.
-	localparam READ_ADVANCE = 6;
-
-	logic [READ_ADVANCE-1:0] hs_pipe, vs_pipe, hb_pipe, vb_pipe;
+	logic [SYNC_TAP:0] hs_pipe, vs_pipe, hb_pipe, vb_pipe;
 
 	always_ff @(posedge clk_sys) begin
 		if (reset) begin
-			hs_pipe <= {READ_ADVANCE{1'b1}};
-			vs_pipe <= {READ_ADVANCE{1'b1}};
-			hb_pipe <= {READ_ADVANCE{1'b1}};
-			vb_pipe <= {READ_ADVANCE{1'b1}};
+			hs_pipe <= '1;
+			vs_pipe <= '1;
+			hb_pipe <= '1;
+			vb_pipe <= '1;
 		end else if (ce_pix) begin
-			hs_pipe <= {hs_pipe[READ_ADVANCE-2:0], hsync_r};
-			vs_pipe <= {vs_pipe[READ_ADVANCE-2:0], vsync_r};
-			hb_pipe <= {hb_pipe[READ_ADVANCE-2:0], hblank_r};
-			vb_pipe <= {vb_pipe[READ_ADVANCE-2:0], vblank_r};
+			hs_pipe <= {hs_pipe[SYNC_TAP-1:0], hsync_r};
+			vs_pipe <= {vs_pipe[SYNC_TAP-1:0], vsync_r};
+			hb_pipe <= {hb_pipe[SYNC_TAP-1:0], hblank_r};
+			vb_pipe <= {vb_pipe[SYNC_TAP-1:0], vblank_r};
 		end
 	end
 
-	// Final sync/blank packet for the registered RGB output stage.
-	// RGB and timing are sampled from the same pre-output pipe tap.
-	wire vga_hs_pre     = hs_pipe[READ_ADVANCE-2];
-	wire vga_vs_pre     = vs_pipe[READ_ADVANCE-2];
-	wire vga_hblank_pre = hb_pipe[READ_ADVANCE-2];
-	wire vga_vblank_pre = vb_pipe[READ_ADVANCE-2];
+	wire vga_hs_pre     = hs_pipe[SYNC_TAP];
+	wire vga_vs_pre     = vs_pipe[SYNC_TAP];
+	wire vga_hblank_pre = hb_pipe[SYNC_TAP];
+	wire vga_vblank_pre = vb_pipe[SYNC_TAP];
 
-	// Pixel Read Addresses
-	wire [7:0] cur_tile_x = h_cnt_r[10:3];
-	wire [5:0] cur_offset = {v_cnt_r[2:0], h_cnt_r[2:0]};
-	wire [7:0] safe_tile_x =
-		(hblank_r || cur_tile_x >= ROW_TILES) ? 8'(ROW_TILES-1) : cur_tile_x;
-	wire [13:0] read_addr = {safe_tile_x, cur_offset}; // [13:2] = word addr, [1:0] = pixel sel
-	wire [11:0] read_word_addr = read_addr[13:2];
-	logic [1:0] pixel_sel_d1;
-	logic [1:0] pixel_sel_d2;
-	logic       buf_state_d1;
-	logic       word_bank_d1;
+	// Pixel read addresses.
+	wire  [7:0]  cur_tile_x     = h_cnt_r[10:3];
+	wire  [5:0]  cur_offset     = {v_cnt_r[2:0], h_cnt_r[2:0]};
+	wire  [7:0]  safe_tile_x    = (hblank_r || cur_tile_x >= ROW_TILES) ? 8'(ROW_TILES-1)
+	                                                                    : cur_tile_x;
+	wire  [13:0] read_addr      = {safe_tile_x, cur_offset}; // [13:2] word addr, [1:0] lane
+	wire  [11:0] read_word_addr = read_addr[13:2];
+	logic [1:0]  pixel_sel_d1;
+	logic [1:0]  pixel_sel_d2;
+	logic        buf_state_d1;
+	logic        word_bank_d1;
 	logic [63:0] raw_word_0_low, raw_word_0_high;
 	logic [63:0] raw_word_1_low, raw_word_1_high;
 
 	always_ff @(posedge clk_sys) begin
 		if (ce_pix) begin
-			pixel_sel_d1 <= read_addr[1:0];
-			buf_state_d1 <= buf_state;
-			word_bank_d1 <= read_word_addr[11];
-			raw_word_0_low <= buffer_0_low[read_word_addr[10:0]];
+			pixel_sel_d1    <= read_addr[1:0];
+			buf_state_d1    <= buf_state;
+			word_bank_d1    <= read_word_addr[11];
+			raw_word_0_low  <= buffer_0_low[read_word_addr[10:0]];
 			raw_word_0_high <= buffer_0_high[read_word_addr[9:0]];
-			raw_word_1_low <= buffer_1_low[read_word_addr[10:0]];
+			raw_word_1_low  <= buffer_1_low[read_word_addr[10:0]];
 			raw_word_1_high <= buffer_1_high[read_word_addr[9:0]];
 		end
 	end
@@ -432,232 +427,61 @@ module vfb_readout #(
 	logic [15:0] raw_pixel;
 	always_ff @(posedge clk_sys) begin
 		if (ce_pix) begin
-			case (pixel_sel_d2)
-				2'b00: raw_pixel <= raw_word[15:0];
-				2'b01: raw_pixel <= raw_word[31:16];
-				2'b10: raw_pixel <= raw_word[47:32];
-				2'b11: raw_pixel <= raw_word[63:48];
-			endcase
+			raw_pixel <= raw_word[{pixel_sel_d2, 4'b0000} +: 16];
 		end
 	end
 
-	// Phosphor decay and RGB formatting
 
-	// Pipeline Stage A: decode + decay LUT
-	wire [2:0] pixel_rgb_comb = raw_pixel[15:13];
-	wire [8:0] pixel_int_comb = raw_pixel[8:0];
-
-	// Map the stored draw-time phase to physical age.
-	wire [3:0] pixel_draw_idx = raw_pixel[12:9];
-	wire [3:0] pixel_age_raw = draw_idx - pixel_draw_idx;
-	wire [5:0] pixel_age_map_offset = {pixel_age_raw, 2'b00};
-	wire [3:0] pixel_age = phosphor_age_map[pixel_age_map_offset +: 4];
-
-	// Approximate 8-bit exponential factors for nominal bases 0.94, 0.96,
-	// and 0.98 across 16 ages.
-	reg [7:0] decay_factor_comb;
-	always_comb begin
-		case ({osd_phosphor_mode, pixel_age})
-			// LUT A (mode 1, base 0.94)
-			{2'd1, 4'd0}:  decay_factor_comb = 8'd255;
-			{2'd1, 4'd1}:  decay_factor_comb = 8'd240;
-			{2'd1, 4'd2}:  decay_factor_comb = 8'd225;
-			{2'd1, 4'd3}:  decay_factor_comb = 8'd212;
-			{2'd1, 4'd4}:  decay_factor_comb = 8'd199;
-			{2'd1, 4'd5}:  decay_factor_comb = 8'd187;
-			{2'd1, 4'd6}:  decay_factor_comb = 8'd176;
-			{2'd1, 4'd7}:  decay_factor_comb = 8'd165;
-			{2'd1, 4'd8}:  decay_factor_comb = 8'd155;
-			{2'd1, 4'd9}:  decay_factor_comb = 8'd146;
-			{2'd1, 4'd10}: decay_factor_comb = 8'd137;
-			{2'd1, 4'd11}: decay_factor_comb = 8'd129;
-			{2'd1, 4'd12}: decay_factor_comb = 8'd121;
-			{2'd1, 4'd13}: decay_factor_comb = 8'd114;
-			{2'd1, 4'd14}: decay_factor_comb = 8'd107;
-			{2'd1, 4'd15}: decay_factor_comb = 8'd101;
-			// LUT B (mode 2, base 0.96)
-			{2'd2, 4'd0}:  decay_factor_comb = 8'd255;
-			{2'd2, 4'd1}:  decay_factor_comb = 8'd245;
-			{2'd2, 4'd2}:  decay_factor_comb = 8'd235;
-			{2'd2, 4'd3}:  decay_factor_comb = 8'd226;
-			{2'd2, 4'd4}:  decay_factor_comb = 8'd217;
-			{2'd2, 4'd5}:  decay_factor_comb = 8'd208;
-			{2'd2, 4'd6}:  decay_factor_comb = 8'd200;
-			{2'd2, 4'd7}:  decay_factor_comb = 8'd192;
-			{2'd2, 4'd8}:  decay_factor_comb = 8'd184;
-			{2'd2, 4'd9}:  decay_factor_comb = 8'd177;
-			{2'd2, 4'd10}: decay_factor_comb = 8'd170;
-			{2'd2, 4'd11}: decay_factor_comb = 8'd163;
-			{2'd2, 4'd12}: decay_factor_comb = 8'd156;
-			{2'd2, 4'd13}: decay_factor_comb = 8'd150;
-			{2'd2, 4'd14}: decay_factor_comb = 8'd144;
-			{2'd2, 4'd15}: decay_factor_comb = 8'd138;
-			// LUT C (mode 3, base 0.98)
-			{2'd3, 4'd0}:  decay_factor_comb = 8'd255;
-			{2'd3, 4'd1}:  decay_factor_comb = 8'd250;
-			{2'd3, 4'd2}:  decay_factor_comb = 8'd245;
-			{2'd3, 4'd3}:  decay_factor_comb = 8'd240;
-			{2'd3, 4'd4}:  decay_factor_comb = 8'd235;
-			{2'd3, 4'd5}:  decay_factor_comb = 8'd230;
-			{2'd3, 4'd6}:  decay_factor_comb = 8'd225;
-			{2'd3, 4'd7}:  decay_factor_comb = 8'd221;
-			{2'd3, 4'd8}:  decay_factor_comb = 8'd216;
-			{2'd3, 4'd9}:  decay_factor_comb = 8'd212;
-			{2'd3, 4'd10}: decay_factor_comb = 8'd208;
-			{2'd3, 4'd11}: decay_factor_comb = 8'd204;
-			{2'd3, 4'd12}: decay_factor_comb = 8'd200;
-			{2'd3, 4'd13}: decay_factor_comb = 8'd196;
-			{2'd3, 4'd14}: decay_factor_comb = 8'd192;
-			{2'd3, 4'd15}: decay_factor_comb = 8'd188;
-			// Off (mode 0) is handled by the bypass mux in stage B.
-			default: decay_factor_comb = 8'd255;
-		endcase
+	// Match the seven pixel enables between raw_pixel and the sync tap.
+	// Composed buffers already include intra-frame attenuation.
+	wire [3:0] phase_delta = draw_idx - raw_pixel[12:9];
+	logic [3:0] age_q;
+	logic [1:0] mode_q;
+	logic bypass_q, bypass_d;
+	logic [15:0] pixel_q, pixel_d;
+	logic [7:0] factor_q;
+	logic [14:0] canonical_pipe [3:7];
+	wire [16:0] product = pixel_d[8:0] * factor_q;
+	wire [8:0] final_z = bypass_d ? pixel_d[8:0] : product[16:8];
+	wire [14:0] background = flash_level == 0 ? 15'd0 : {3'd0, 3'b111, 1'b0, flash_level};
+	always_ff @(posedge clk_sys) if (ce_pix) begin
+		pixel_q  <= raw_pixel;
+		age_q    <= phosphor_age_map[{phase_delta, 2'b00} +: 4];
+		mode_q   <= intra_frame_mode;
+		bypass_q <= display_is_composed || intra_frame_mode == 0;
+		pixel_d  <= pixel_q;
+		factor_q <= vfb_decay_factor(mode_q, age_q);
+		bypass_d <= bypass_q;
+		canonical_pipe[3] <= (final_z == 0 || pixel_d[15:13] == 0) ? background :
+		                     {3'd0, pixel_d[15:13], final_z};
+		for (int i = 4; i <= 7; i++) canonical_pipe[i] <= canonical_pipe[i-1];
 	end
 
-	// Register LUT output with the decoded pixel fields.
-	logic [7:0] decay_factor_r;
-	logic [8:0] pixel_int_r;
-	logic [2:0] pixel_rgb_r;
-	logic [1:0] phosphor_mode_r;
-	always_ff @(posedge clk_sys) begin
-		if (ce_pix) begin
-			decay_factor_r <= decay_factor_comb;
-			pixel_int_r    <= pixel_int_comb;
-			pixel_rgb_r    <= pixel_rgb_comb;
-			phosphor_mode_r <= osd_phosphor_mode;
-		end
-	end
-
-	// Pipeline Stage B: multiply + bypass mux
-	wire [16:0] decayed_full = pixel_int_r * decay_factor_r;  // 9x8 = 17 bits
-	wire [8:0]  decayed_int  = decayed_full[16:8];            // >>8
-
-	// Off mode passes pixel_int without modification.
-	wire [8:0] final_int_comb = (phosphor_mode_r == 2'd0) ? pixel_int_r : decayed_int;
-
-	// Register multiply output before excess/spill conversion.
-	logic [8:0] final_int;
-	logic [2:0] pixel_rgb;
-	always_ff @(posedge clk_sys) begin
-		if (ce_pix) begin
-			final_int <= final_int_comb;
-			pixel_rgb <= pixel_rgb_r;
-		end
-	end
-
-	// For overflowed non-white pixels, clamp selected channels to 232 and split
-	// excess intensity across unselected channels, capped at 64. White remains
-	// saturated at 255.
-	localparam logic [7:0] OVERFLOW_MAIN_CEIL = 8'd232;
-	localparam logic [8:0] OVERFLOW_SPILL_BASE = 9'd232;
-	localparam logic [8:0] OVERFLOW_SPILL_CAP = 9'd64;
-
-	logic [8:0] overflow_rest;
-	logic [8:0] spill_half_raw;
-	logic [7:0] spill_full;
-	logic [7:0] spill_half;
-	logic [7:0] out_r_int;
-	logic [7:0] out_g_int;
-	logic [7:0] out_b_int;
-
-	assign overflow_rest =
-		final_int[8] ? (final_int - OVERFLOW_SPILL_BASE) : 9'd0;
-	assign spill_half_raw = overflow_rest >> 1;
-	assign spill_full =
-		(overflow_rest > OVERFLOW_SPILL_CAP)
-			? 8'd64 : overflow_rest[7:0];
-	assign spill_half =
-		(spill_half_raw > OVERFLOW_SPILL_CAP)
-			? 8'd64 : spill_half_raw[7:0];
-
-	always_comb begin
-		out_r_int = 8'd0;
-		out_g_int = 8'd0;
-		out_b_int = 8'd0;
-
-		if (!final_int[8]) begin
-			out_r_int = pixel_rgb[2] ? final_int[7:0] : 8'd0;
-			out_g_int = pixel_rgb[1] ? final_int[7:0] : 8'd0;
-			out_b_int = pixel_rgb[0] ? final_int[7:0] : 8'd0;
-		end else begin
-			unique case (pixel_rgb)
-				3'b001: begin
-					out_r_int = spill_half;
-					out_g_int = spill_half;
-					out_b_int = OVERFLOW_MAIN_CEIL;
-				end
-				3'b010: begin
-					out_r_int = spill_half;
-					out_g_int = OVERFLOW_MAIN_CEIL;
-					out_b_int = spill_half;
-				end
-				3'b011: begin
-					out_r_int = spill_full;
-					out_g_int = OVERFLOW_MAIN_CEIL;
-					out_b_int = OVERFLOW_MAIN_CEIL;
-				end
-				3'b100: begin
-					out_r_int = OVERFLOW_MAIN_CEIL;
-					out_g_int = spill_half;
-					out_b_int = spill_half;
-				end
-				3'b101: begin
-					out_r_int = OVERFLOW_MAIN_CEIL;
-					out_g_int = spill_full;
-					out_b_int = OVERFLOW_MAIN_CEIL;
-				end
-				3'b110: begin
-					out_r_int = OVERFLOW_MAIN_CEIL;
-					out_g_int = OVERFLOW_MAIN_CEIL;
-					out_b_int = spill_full;
-				end
-				3'b111: begin
-					out_r_int = 8'd255;
-					out_g_int = 8'd255;
-					out_b_int = 8'd255;
-				end
-				default: begin
-					out_r_int = 8'd0;
-					out_g_int = 8'd0;
-					out_b_int = 8'd0;
-				end
-			endcase
-		end
-	end
+	wire [23:0] live_rgb;
+	vfb_atari_dac live_dac (
+		.clk_sys(clk_sys), .ce_pix(ce_pix), .pixel(canonical_pipe[3]), .rgb(live_rgb)
+	);
 
 	// Registered output stage.
 	always_ff @(posedge clk_sys) begin
 		if (reset) begin
-			VGA_R <= 8'd0;
-			VGA_G <= 8'd0;
-			VGA_B <= 8'd0;
-			VGA_HS <= 1'b1;
-			VGA_VS <= 1'b1;
-			VGA_HBLANK <= 1'b1;
-			VGA_VBLANK <= 1'b1;
+			CANONICAL_PIXEL <= 16'd0;
+			VISIBLE_RGB     <= 24'd0;
+			VGA_HS          <=  1'b1;
+			VGA_VS          <=  1'b1;
+			VGA_HBLANK      <=  1'b1;
+			VGA_VBLANK      <=  1'b1;
 		end else if (ce_pix) begin
-			VGA_HS <= vga_hs_pre;
-			VGA_VS <= vga_vs_pre;
+			VGA_HS     <= vga_hs_pre;
+			VGA_VS     <= vga_vs_pre;
 			VGA_HBLANK <= vga_hblank_pre;
 			VGA_VBLANK <= vga_vblank_pre;
 
-			if (~vga_hblank_pre && ~vga_vblank_pre) begin
-				if (final_int == 9'd0 || pixel_rgb == 3'b000) begin
-					// Background flash effect for black pixels
-					VGA_R <= FLASH_PARAM[23:16];
-					VGA_G <= FLASH_PARAM[15:8];
-					VGA_B <= FLASH_PARAM[7:0];
-				end else begin
-					VGA_R <= out_r_int;
-					VGA_G <= out_g_int;
-					VGA_B <= out_b_int;
-				end
-			end else begin
-				VGA_R <= 8'd0;
-				VGA_G <= 8'd0;
-				VGA_B <= 8'd0;
-			end
+			CANONICAL_PIXEL <= (vga_hblank_pre || vga_vblank_pre) ? 16'd0
+			                                                      : {1'b0, canonical_pipe[7]};
+			VISIBLE_RGB     <= (vga_hblank_pre || vga_vblank_pre) ? 24'd0 : live_rgb;
 		end
 	end
 
 endmodule
+`default_nettype wire

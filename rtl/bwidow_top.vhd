@@ -1,5 +1,9 @@
 --
--- Black Widow game wrapper derived from the Asteroids Deluxe model.
+-- Black Widow machine wrapper for MiSTer.
+-- Reworked by Videodr0me in 2026 for synchronous reset, machine pause,
+-- signed vector coordinates, EAROM access and separate POKEY outputs.
+--
+-- Derived from MikeJ's Asteroids Deluxe model.
 -- Copyright (c) MikeJ - May 2004
 --
 -- All rights reserved
@@ -32,13 +36,7 @@
 --
 -- You are responsible for any legal issues arising from your use of this code.
 --
--- The latest version of this file can be found at: www.fpgaarcade.com
---
 -- Email support@fpgaarcade.com
---
--- Revision list
---
--- version 001 initial release
 --
 
 library ieee;
@@ -55,42 +53,53 @@ entity BWIDOW_TOP is
     input_3           : in  std_logic_vector( 7 downto 0);
     input_4           : in  std_logic_vector( 7 downto 0);
 
-    AUDIO_OUT         : out   std_logic_vector(7 downto 0);
+    POKEYA_AUDIO      : out   std_logic_vector(7 downto 0);
+    POKEYB_AUDIO      : out   std_logic_vector(7 downto 0);
 
     dn_addr           : in std_logic_vector(15 downto 0);
     dn_data           : in std_logic_vector(7 downto 0);
     dn_wr					: in std_logic;
     
-    AVG_X_OUT         : out std_logic_vector(13 downto 0);
-    AVG_Y_OUT         : out std_logic_vector(13 downto 0);
+    AVG_X_OUT         : out std_logic_vector(15 downto 0);
+    AVG_Y_OUT         : out std_logic_vector(15 downto 0);
     AVG_Z_OUT         : out std_logic_vector(7 downto 0);
     AVG_RGB_OUT       : out std_logic_vector(2 downto 0);
     AVG_IS_DOT_OUT    : out std_logic;
     AVG_HALTED_OUT    : out std_logic;
+    AVG_SOURCE_TICK : out std_logic;
 
 	RESET_L           : in    std_logic;
+	NVRAM_LOADING     : in    std_logic;
 
 	pause_h				: in    std_logic;
 
-    -- Game clocks
-    clk_6	      :  in  std_logic;
     clk_12            :  in  std_logic;
 
-	 -- Hiscore interface
-	hs_address   : in  std_logic_vector(15 downto 0);
-	hs_data_out  : out std_logic_vector(7 downto 0);
-	hs_data_in   : in  std_logic_vector(7 downto 0);
-	hs_write     : in  std_logic
+	page_write    : out std_logic;
+	page_addr     : out std_logic_vector(7 downto 0);
+	write_zero    : out std_logic;
+	cpu_pc        : out std_logic_vector(15 downto 0);
+	cpu_acc       : out std_logic_vector(4 downto 0);
+	ram_swap      : out std_logic;
+	ram_addr      : in  std_logic_vector(10 downto 0);
+	ram_data      : out std_logic_vector(7 downto 0);
+	earom_addr    : out std_logic_vector(5 downto 0);
+	earom_din     : out std_logic_vector(7 downto 0);
+	earom_wr      : out std_logic;
+	earom_ctrl_wr : out std_logic;
+	earom_dout    : in  std_logic_vector(7 downto 0);
+	earom_reset   : out std_logic
 
     );
 end;
 
 architecture RTL of BWIDOW_TOP is
-  signal delay_count          : std_logic_vector(7 downto 0) := (others => '0');
-  signal reset_6_l            : std_logic;
+  signal delay_count          : std_logic_vector(8 downto 0) := (others => '0');
+  signal reset_12_l           : std_logic := '0';
+  signal wd_reset             : std_logic;
 
-  signal x_vector14           : std_logic_vector(13 downto 0);
-  signal y_vector14           : std_logic_vector(13 downto 0);
+  signal x_vector             : std_logic_vector(15 downto 0);
+  signal y_vector             : std_logic_vector(15 downto 0);
   signal z_vector             : std_logic_vector(7 downto 0);
   signal avg_is_dot           : std_logic;
   signal avg_halted           : std_logic;
@@ -99,35 +108,38 @@ architecture RTL of BWIDOW_TOP is
 
 begin
 
-  -- Hold the game core in reset for 256 clk_6 cycles.
-
-  p_delay : process(RESET_L, clk_6)
+  -- Hold reset for 512 clocks after an external reset or NVRAM load.
+  -- An EAROM restore during watchdog reset must let the watchdog finish counting.
+  p_delay : process(clk_12)
   begin
-    if (RESET_L = '0') then
-      delay_count <= x"00";
-      reset_6_l <= '0';
-    elsif rising_edge(clk_6) then
-      if (delay_count(7 downto 0) = (x"FF")) then
-        delay_count <= (x"FF");
-        reset_6_l <= '1';
+    if rising_edge(clk_12) then
+      if RESET_L = '0' or (NVRAM_LOADING = '1' and wd_reset = '0') then
+        delay_count <= (others => '0');
+        reset_12_l <= '0';
+      elsif delay_count = "111111111" then
+        reset_12_l <= '1';
       else
-        delay_count <= delay_count + "1";
-        reset_6_l <= '0';
+        delay_count <= delay_count + 1;
+        reset_12_l <= '0';
       end if;
     end if;
   end process;
 
   mybwidow: entity work.bwidow port map (
 		clk              => clk_12,
-		reset_h          => not reset_6_l,
+		reset_h          => not reset_12_l,
+		nvram_loading    => NVRAM_LOADING,
+		wd_reset         => wd_reset,
 		pause_h 			  => pause_h,
-		analog_sound_out => AUDIO_OUT,
-		analog_x14_out   => x_vector14,
-		analog_y14_out   => y_vector14,
+		pokeya_audio     => POKEYA_AUDIO,
+		pokeyb_audio     => POKEYB_AUDIO,
+		analog_x_out     => x_vector,
+		analog_y_out     => y_vector,
 		analog_z_out     => z_vector,
 		rgb_out          => rgb,
 		is_dot_out       => avg_is_dot,
 		avg_halted_out   => avg_halted,
+		avg_source_tick => AVG_SOURCE_TICK,
 		dbg              => open,
 		SW_B4            => SW_B4,
 		SW_D4            => SW_D4,
@@ -137,14 +149,24 @@ begin
 		dn_addr          =>dn_addr,
 		dn_data          =>dn_data,
 		dn_wr            =>dn_wr,
-		hs_address       =>hs_address,
-		hs_data_out      =>hs_data_out,
-		hs_data_in       =>hs_data_in,
-		hs_write         =>hs_write
+		page_write        => page_write,
+		page_addr         => page_addr,
+		write_zero        => write_zero,
+		cpu_pc            => cpu_pc,
+		cpu_acc           => cpu_acc,
+		ram_addr          => ram_addr,
+		ram_data          => ram_data,
+		ram_swap          => ram_swap,
+		earom_addr       => earom_addr,
+		earom_din        => earom_din,
+		earom_wr         => earom_wr,
+		earom_ctrl_wr    => earom_ctrl_wr,
+		earom_dout       => earom_dout,
+		earom_reset      => earom_reset
 	);
 
-  AVG_X_OUT      <= x_vector14;
-  AVG_Y_OUT      <= y_vector14;
+  AVG_X_OUT      <= x_vector;
+  AVG_Y_OUT      <= y_vector;
   AVG_Z_OUT      <= z_vector;
   AVG_RGB_OUT    <= rgb;
   AVG_IS_DOT_OUT <= avg_is_dot;

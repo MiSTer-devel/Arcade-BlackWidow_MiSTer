@@ -4,6 +4,9 @@
 //  https://github.com/JimmyStones/Pause_MiSTer
 //
 //  Copyright (c) 2021 Jim Gregory
+//  Videodr0me added automatic resume after video changes and a pause
+//  delay for EAROM writes in 2026.
+//  SPDX-License-Identifier: GPL-3.0-or-later
 //
 //  This program is free software; you can redistribute it and/or modify it
 //  under the terms of the GNU General Public License as published by the Free
@@ -19,82 +22,87 @@
 //  with this program; if not, write to the Free Software Foundation, Inc.,
 //  51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA.
 //============================================================================
-/*
- Features:
-  - Pause can be triggered by user input, hiscore module or OSD opening (optionally controlled by setting in OSD)
-  - When paused the RGB outputs will be halved after 10 seconds to reduce burn-in (optionally controlled by setting in OSD)
-  - Reset signal will cancel user triggered pause
-  
- Version history:
- 0001 - 2021-03-15 -	First marked release
- 0002 - 2021-08-28 -	Add optional output of dim_video signal (currently used by Galaga)
-============================================================================
-*/
+// The pause button, an external request or the OSD can pause the game.
+// With dimming enabled, dim_video asserts after 60 seconds of continuous pause.
+`default_nettype none
+
 module pause #(
-	parameter						RW=8,						// Width of red channel
-	parameter						GW=8,						// Width of green channel
-	parameter						BW=8,						// Width of blue channel
-	parameter						CLKSPD = 12				// Main clock speed in MHz
+	parameter RW     =          8, // Width of red channel
+	parameter GW     =          8, // Width of green channel
+	parameter BW     =          8, // Width of blue channel
+	parameter CLK_HZ = 12_096_000  // Main clock in Hz
 )
 (
-	input								clk_sys,					// Core system clock (should match HPS module)
-	input								reset,					// CPU reset signal (active-high)
-	input								user_button,			// User pause button signal (active-high)
-	input								pause_request,			// Pause requested by other code (active-high)
-	input [1:0]						options,					// Pause options from OSD 
-																	//   [0] = pause in OSD (active-high)
-																	//   [1] = dim video (active-high)
-	input 							OSD_STATUS,				// OSD is open (active-high)
-	input	[(RW-1):0]				r,							// Red channel
-	input	[(GW-1):0]				g,							// Green channel
-	input	[(BW-1):0]				b,							// Blue channel
+	input wire            clk_sys,       // Clock matching CLK_HZ
+	input wire            reset,         // CPU reset signal (active-high)
+	input wire            user_button,   // User pause button signal (active-high)
+	input wire            pause_request, // Pause requested by other code (active-high)
+	input wire            video_resized,
+	input wire            framing_changed,
+	input wire            machine_running,
+	input wire            save_busy,
+	input wire [1:0]      options,       // Pause options from OSD
+	                                     //   [0] = pause in OSD (active-high)
+	                                     //   [1] = dim video (active-high)
+	input wire            OSD_STATUS,    // OSD is open (active-high)
+	input wire [(RW-1):0] r,             // Red channel
+	input wire [(GW-1):0] g,             // Green channel
+	input wire [(BW-1):0] b,             // Blue channel
 
-	output							pause_cpu,				// Pause signal to CPU (active-high)
-`ifdef PAUSE_OUTPUT_DIM
-	output							dim_video,				// Dim video requested (active-high)
-`endif
-	output [(RW+GW+BW-1):0]		rgb_out					// RGB output to arcade_video module
-
+	output wire                  pause_cpu,        // Pause signal to CPU (active-high)
+	output reg                   dim_video = 1'b0, // Source-clock dim request
+	output wire [(RW+GW+BW-1):0] rgb_out           // RGB output after optional dimming
 );
 
 // Option constants
-localparam 		pause_in_osd	= 1'b0;
-localparam 		dim_video_timer= 1'b1;
+localparam pause_in_osd    = 1'b0;
+localparam dim_video_timer = 1'b1;
 
-reg				pause_toggle	= 1'b0;					// User paused (active-high)
-reg [31:0]		pause_timer		= 1'b0;					// Time since pause
-reg [31:0]		dim_timeout		= (CLKSPD*10000000);	// Time until video output dim (10 seconds @ CLKSPD Mhz)
-`ifndef PAUSE_OUTPUT_DIM
-wire 			dim_video;				 				// Dim video requested (active-high)
-`endif
+reg               pause_toggle     =  1'b0; // User paused (active-high)
+reg [31:0]        pause_timer      = 32'd0;
+localparam [31:0] save_timeout     = CLK_HZ * 32'd6;
+localparam [31:0] dim_timeout      = CLK_HZ * 32'd60;
+reg               user_button_last =  1'b0;
 
-assign pause_cpu = (pause_request | pause_toggle  | (OSD_STATUS & options[pause_in_osd])) & !reset;
-assign dim_video = (pause_timer >= dim_timeout);
+// A resize or framing change needs fresh vectors. Resume play and
+// skip automatic pause until the menu closes.
+wire resume_for_video = video_resized || framing_changed;
+reg  skip_osd_pause = 1'b0;
+wire osd_pause = OSD_STATUS && options[pause_in_osd] && !skip_osd_pause;
+
+// The 6502 finishes pending writes before it stops. If the last write starts
+// an EAROM update, save_busy rises while the machine is still running.
+reg  pause_held   = 1'b0;
+wire pause_wanted = (pause_request || pause_toggle || osd_pause) && !reset;
+wire waiting      = pause_wanted && !pause_held && machine_running;
+wire wait_expired = pause_timer >= save_timeout - 32'd1;
+assign pause_cpu = pause_wanted && (pause_held || !save_busy);
 
 always @(posedge clk_sys) begin
-
-	// Track user pause button down
-	reg user_button_last;
 	user_button_last <= user_button;
-	if(!user_button_last & user_button) pause_toggle <= ~pause_toggle;
+	if (reset || !OSD_STATUS) skip_osd_pause <= 1'b0;
+	else if (resume_for_video) skip_osd_pause <= 1'b1;
 
-	// Clear user pause on reset
-	if(pause_toggle & reset) pause_toggle <= 0;
+	if (reset || resume_for_video) pause_toggle <= 1'b0;
+	else if (!user_button_last && user_button) pause_toggle <= ~pause_toggle;
 
-	if(pause_cpu & options[dim_video_timer])
-	begin
-		// Track pause duration for video dim
-		if((pause_timer<dim_timeout))
-		begin
-			pause_timer <= pause_timer + 1'b1;
-		end
-	end
-	else
-	begin
-		pause_timer <= 1'b0;
+	// Scores and bookkeeping take up to about five seconds. Bound the wait
+	// from the first request, then reuse the counter for 60 seconds of dim delay.
+	pause_held <= pause_wanted && (!waiting || wait_expired);
+	if (waiting) begin
+		pause_timer <= wait_expired ? 32'd0 : pause_timer + 1'b1;
+		dim_video   <= 1'b0;
+	end else if (pause_cpu && options[dim_video_timer]) begin
+		dim_video <= pause_held && pause_timer >= dim_timeout - 32'd1;
+		if (!pause_held) pause_timer <= 32'd1;
+		else if (pause_timer < dim_timeout) pause_timer <= pause_timer + 1'b1;
+	end else begin
+		pause_timer <= 32'd0;
+		dim_video   <=  1'b0;
 	end
 end
 
-assign rgb_out = dim_video ? {r >> 1,g >> 1, b >> 1} : {r,g,b};
+assign rgb_out = dim_video ? {r >> 1, g >> 1, b >> 1} : {r, g, b};
 
 endmodule
+`default_nettype wire

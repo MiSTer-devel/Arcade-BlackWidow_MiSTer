@@ -1,461 +1,270 @@
 // ============================================================================
-// RGB24 line-local RLE16 encoder.
-// written 2026 by Videodr0me
+// Line-local RLE encoder for post-decay display words.
+// Copyright (C) 2026 Videodr0me
+// SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Implemented RLE16 control table. Each output token is one 16-bit word;
-// full RGB literals use two tokens:
-//   0x0: full RGB literal, word0 [11:4]=R [3:0]=count-1,
-//        word1 [15:8]=G [7:0]=B
-//   0x1..0x7: masked intensity run, opcode bits are {R,G,B} mask,
-//        [11:4]=intensity [3:0]=count-1
-//   0x8: repeat previous decoded RGB, [11:0]=count-1
-//   0x9..0xE: main-ceiling spill run for masks 001..110:
-//        opcode bits [2:0] are {R,G,B} main-channel mask,
-//        channels with mask bit 1 decode to 232,
-//        channels with mask bit 0 decode to [11:4] spill intensity,
-//        [3:0]=count-1. Examples:
-//        mask 110, spill 49 => RGB=(232,232,49)
-//        mask 001, spill 129 => RGB=(129,129,232)
-//   0xF: black run, [11:0]=count-1. An odd SDR packer filler is 0xF000.
-//        The line descriptor suppresses filler words in normal operation.
-//
-// The previous decoded RGB is reset to black at each line boundary.
-// The encoder therefore terminates every line independently and emits token_eol
-// on the final real word of the line.
+// {1'b1, pixel[14:0]} emits one literal pixel.
+// {3'd0, op[1:0], count_m1[10:0]} emits 1..2048 black pixels (00)
+// or repeats the previous pixel (01). The repeat reference starts at black.
+// token_eol marks the final token separately.
+// line_end marks the first pixel enable of horizontal blanking, with pixel_valid low.
 // ============================================================================
 
-module vfb_rle_encoder (
-	input  logic        clk_sys,
-	input  logic        reset,
+`default_nettype none
 
-	input  logic        pixel_valid,
-	input  logic [23:0] rgb_in,
-	input  logic        line_end,
+module vfb_rle_encoder (
+	input  wire         clk_sys,
+	input  wire         reset,
+	input  wire         frame_restart,
+
+	input  wire         pixel_valid,
+	input  wire  [15:0] canonical_in,
+	input  wire         line_end,
 
 	output logic        token_valid,
-	input  logic        token_ready,
+	input  wire         token_ready,
 	output logic [15:0] token_data,
 	output logic        token_eol,
 
+	// Sticky until reset. A black_gap or blocked run close sets overflow,
+	// even when the final run is accepted on retry.
 	output logic        overflow
 );
 
 	localparam integer RUN_FIFO_DEPTH = 16;
-	localparam integer RUN_FIFO_AW = 4;
-	localparam integer RUN_FIFO_WIDTH = 1 + 13 + 24;
-	localparam logic [RUN_FIFO_AW-1:0] RUN_FIFO_LAST = {RUN_FIFO_AW{1'b1}};
-	localparam logic [7:0] SPILL_MAIN_CEIL = 8'd232;
+	localparam integer RUN_FIFO_AW    = $clog2(RUN_FIFO_DEPTH);
 
-	typedef enum logic [2:0] {
+	typedef struct packed {
+		logic        eol;
+		logic [12:0] count;
+		logic [15:0] sample;
+	} run_entry_t;
+
+	typedef enum logic [1:0] {
 		EMIT_IDLE,
 		EMIT_BLACK,
-		EMIT_INTENSITY,
-		EMIT_SPILL,
-		EMIT_LITERAL0,
-		EMIT_LITERAL1,
+		EMIT_COLOR,
 		EMIT_REPEAT
 	} emit_state_t;
 
-	logic        run_valid;
-	logic [23:0] run_rgb;
-	logic [12:0] run_count;
-	logic        input_pixel_valid;
-	logic [23:0] input_rgb;
-	logic        input_line_end;
+	function automatic logic [15:0] canonicalize(input logic [15:0] sample);
+		canonicalize = {1'b0, sample[14:0]};
+	endfunction
 
-	// Keep this 16-entry queue in local registers. A pending register separates
-	// run detection from the queue write mux while preserving one run per clock.
-	(* ramstyle = "logic" *) logic [RUN_FIFO_WIDTH-1:0] run_fifo_entry [0:RUN_FIFO_DEPTH-1];
-	logic [RUN_FIFO_AW:0] run_fifo_used;
-	logic                         pending_valid;
-	logic [RUN_FIFO_WIDTH-1:0]    pending_entry;
+	function automatic logic [10:0] count_m1_2048(input logic [12:0] count);
+		count_m1_2048 = (count >= 13'd2048) ? 11'h7ff : count[10:0] - 11'd1;
+	endfunction
+
+	logic        input_valid;
+	logic [15:0] input_sample;
+	logic        input_line_end;
+	logic        run_valid;
+	logic [15:0] run_sample;
+	logic [12:0] run_count;
+	logic [6:0]  deferred_eols;
+
+	(* ramstyle = "logic" *) run_entry_t run_fifo [0:RUN_FIFO_DEPTH-1];
+	logic [RUN_FIFO_AW:0]   run_fifo_used;
+	logic [RUN_FIFO_AW-1:0] run_fifo_rd_ptr;
+	logic [RUN_FIFO_AW-1:0] run_fifo_wr_ptr;
+	logic                   pending_valid;
+	run_entry_t             pending_entry;
+	logic                   prefetch_valid;
+	run_entry_t             prefetch_entry;
 
 	emit_state_t emit_state;
-	logic [23:0] emit_rgb;
-	logic [12:0] emit_count;
-	logic [12:0] emit_repeat_remaining;
+	logic [15:0] emit_sample;
+	logic [12:0] emit_remaining;
 	logic        emit_eol;
-	logic [3:0]  emit_literal_count_m1;
 
-	function automatic logic is_black(input logic [23:0] rgb);
-		is_black = (rgb == 24'd0);
-	endfunction
+	run_entry_t run_fifo_head;
+	run_entry_t start_entry;
+	run_entry_t completed_run;
 
-	function automatic logic is_masked_intensity(input logic [23:0] rgb);
-		logic [7:0] r;
-		logic [7:0] g;
-		logic [7:0] b;
-		logic [7:0] intensity;
-		logic       valid;
-		logic       mismatch;
-		begin
-			r = rgb[23:16];
-			g = rgb[15:8];
-			b = rgb[7:0];
-			valid = 1'b0;
-			mismatch = 1'b0;
-			intensity = 8'd0;
-
-			if (r != 0) begin
-				intensity = r;
-				valid = 1'b1;
-			end
-			if (g != 0) begin
-				if (!valid) begin
-					intensity = g;
-					valid = 1'b1;
-				end else if (g != intensity)
-					mismatch = 1'b1;
-			end
-			if (b != 0) begin
-				if (!valid) begin
-					intensity = b;
-					valid = 1'b1;
-				end else if (b != intensity)
-					mismatch = 1'b1;
-			end
-			is_masked_intensity = valid && !mismatch;
-		end
-	endfunction
-
-	function automatic [2:0] rgb_mask(input logic [23:0] rgb);
-		rgb_mask = {
-			(rgb[23:16] != 8'd0),
-			(rgb[15:8]  != 8'd0),
-			(rgb[7:0]   != 8'd0)
-		};
-	endfunction
-
-	function automatic [2:0] spill_main_mask(input logic [23:0] rgb);
-		spill_main_mask = {
-			(rgb[23:16] == SPILL_MAIN_CEIL),
-			(rgb[15:8]  == SPILL_MAIN_CEIL),
-			(rgb[7:0]   == SPILL_MAIN_CEIL)
-		};
-	endfunction
-
-	function automatic [7:0] spill_intensity(input logic [23:0] rgb);
-		begin
-			if (rgb[23:16] != SPILL_MAIN_CEIL)
-				spill_intensity = rgb[23:16];
-			else if (rgb[15:8] != SPILL_MAIN_CEIL)
-				spill_intensity = rgb[15:8];
-			else
-				spill_intensity = rgb[7:0];
-		end
-	endfunction
-
-	function automatic logic is_main_ceiling_spill(input logic [23:0] rgb);
-		logic [2:0] mask;
-		logic [7:0] spill;
-		logic       valid;
-		logic       mismatch;
-		begin
-			mask = spill_main_mask(rgb);
-			valid = 1'b0;
-			mismatch = 1'b0;
-			spill = 8'd0;
-
-			if (mask != 3'b000 && mask != 3'b111) begin
-				if (rgb[23:16] != SPILL_MAIN_CEIL) begin
-					spill = rgb[23:16];
-					valid = 1'b1;
-				end
-				if (rgb[15:8] != SPILL_MAIN_CEIL) begin
-					if (!valid) begin
-						spill = rgb[15:8];
-						valid = 1'b1;
-					end else if (rgb[15:8] != spill)
-						mismatch = 1'b1;
-				end
-				if (rgb[7:0] != SPILL_MAIN_CEIL) begin
-					if (!valid) begin
-						spill = rgb[7:0];
-						valid = 1'b1;
-					end else if (rgb[7:0] != spill)
-						mismatch = 1'b1;
-				end
-			end
-
-			is_main_ceiling_spill =
-				(mask != 3'b000) && (mask != 3'b111) && !mismatch;
-		end
-	endfunction
-
-	function automatic [11:0] count_m1_12(input logic [12:0] count);
-		count_m1_12 = count[11:0] - 12'd1;
-	endfunction
-
-	function automatic [3:0] count_m1_4(input logic [4:0] count);
-		count_m1_4 = count[3:0] - 4'd1;
-	endfunction
-
-	wire emit_can_write = !token_valid || token_ready;
-	wire emit_busy = (emit_state != EMIT_IDLE);
-	wire emit_finishes_now =
-		emit_can_write &&
-		((emit_state == EMIT_BLACK && emit_repeat_remaining <= 13'd4096) ||
-		 (emit_state == EMIT_INTENSITY &&
-		  emit_repeat_remaining == 13'd0) ||
-		 (emit_state == EMIT_SPILL &&
-		  emit_repeat_remaining == 13'd0) ||
-		 (emit_state == EMIT_LITERAL1 &&
-		  emit_repeat_remaining == 13'd0) ||
-		 (emit_state == EMIT_REPEAT &&
-		  emit_repeat_remaining <= 13'd4096));
-	wire emit_available_for_new = !emit_busy || emit_finishes_now;
-	wire [4:0] first_count =
-		(emit_count > 13'd16) ? 5'd1 : {1'b0, emit_count[3:0]};
-
-	wire run_fifo_empty = (run_fifo_used == 0);
-	wire run_fifo_full = (run_fifo_used == RUN_FIFO_DEPTH);
-	wire run_fifo_pop = emit_available_for_new && !run_fifo_empty;
-	wire [RUN_FIFO_WIDTH-1:0] run_fifo_head = run_fifo_entry[0];
-	wire        run_fifo_head_eol   = run_fifo_head[37];
-	wire [12:0] run_fifo_head_count = run_fifo_head[36:24];
-	wire [23:0] run_fifo_head_rgb   = run_fifo_head[23:0];
-	wire [RUN_FIFO_AW-1:0] run_fifo_used_low =
-		run_fifo_used[RUN_FIFO_AW-1:0];
-	wire [RUN_FIFO_AW-1:0] run_fifo_tail_after_pop =
-		run_fifo_used_low - {{(RUN_FIFO_AW-1){1'b0}}, 1'b1};
-	wire [RUN_FIFO_AW-1:0] run_fifo_push_idx =
-		run_fifo_pop ? run_fifo_tail_after_pop : run_fifo_used_low;
+	wire run_fifo_empty    = (run_fifo_used == 0);
+	wire run_fifo_full     = (run_fifo_used == RUN_FIFO_DEPTH);
+	wire emit_can_write    = !token_valid || token_ready;
+	wire emit_busy         = (emit_state != EMIT_IDLE);
+	wire emit_finishes     = emit_can_write && emit_busy &&
+	                         (((emit_state == EMIT_COLOR) && (emit_remaining == 13'd1)) ||
+	                          ((emit_state != EMIT_COLOR) && (emit_remaining <= 13'd2048)));
+	wire emit_available    = !emit_busy || emit_finishes;
+	wire run_fifo_pop      = !prefetch_valid && !run_fifo_empty;
+	wire start_prefetch    = emit_available && prefetch_valid;
+	wire start_fifo_head   = emit_available && !prefetch_valid && run_fifo_pop;
+	wire start_emit        = start_prefetch || start_fifo_head;
 	wire run_fifo_can_push = !run_fifo_full || run_fifo_pop;
-	wire run_fifo_push = pending_valid && run_fifo_can_push;
-	wire pixel_extends_run =
-		input_pixel_valid && run_valid && input_rgb == run_rgb &&
-		run_count < 13'd4096;
-	wire pixel_finishes_run =
-		input_pixel_valid && run_valid && !pixel_extends_run;
-	wire line_finishes_run = input_line_end && run_valid;
-	wire [RUN_FIFO_WIDTH-1:0] completed_run_entry = {
-		line_finishes_run,
-		run_count,
-		run_rgb
-	};
-	wire run_close_request =
-		pixel_finishes_run || line_finishes_run;
-	wire pending_ready = !pending_valid || run_fifo_can_push;
-	wire run_close_accept = run_close_request && pending_ready;
+	wire run_fifo_push     = pending_valid && run_fifo_can_push;
+	wire pending_ready     = !pending_valid || run_fifo_can_push;
+	wire emit_deferred_eol = pending_ready && (deferred_eols != 0);
+	wire run_ready         = pending_ready && (deferred_eols == 0);
 
-	task automatic start_emit(
-		input logic [23:0] rgb,
-		input logic [12:0] count,
-		input logic eol
-	);
-		begin
-			emit_rgb <= rgb;
-			emit_count <= count;
-			emit_eol <= eol;
-			emit_literal_count_m1 <=
-				count_m1_4((count > 13'd16) ? 5'd1 :
-					{1'b0, count[3:0]});
-			if (is_black(rgb)) begin
-				emit_state <= EMIT_BLACK;
-				emit_repeat_remaining <= count;
-			end else if (is_masked_intensity(rgb)) begin
-				emit_state <= EMIT_INTENSITY;
-				emit_repeat_remaining <=
-					count - ((count > 13'd16) ? 13'd1 : count);
-			end else if (is_main_ceiling_spill(rgb)) begin
-				emit_state <= EMIT_SPILL;
-				emit_repeat_remaining <=
-					count - ((count > 13'd16) ? 13'd1 : count);
-			end else begin
-				emit_state <= EMIT_LITERAL0;
-				emit_repeat_remaining <=
-					count - ((count > 13'd16) ? 13'd1 : count);
-			end
-		end
-	endtask
+	// If a color change extends a blocked run, the entire open run becomes black.
+	// Counting the new pixel keeps later pixels at their original X positions.
+	wire black_gap          = input_valid && run_valid &&
+	                          (input_sample != run_sample) && !run_ready;
+	wire pixel_extends_run  = input_valid && run_valid &&
+	                          ((input_sample == run_sample) || !run_ready) &&
+	                          (run_count < 13'd4096);
+	wire pixel_finishes_run = input_valid && run_valid && !pixel_extends_run;
+	wire line_finishes_run  = input_line_end && run_valid;
+	wire run_close_request  = pixel_finishes_run || line_finishes_run;
+
+	// Retry the final run during horizontal blanking. At the first pixel of the
+	// next line, count any EOL still pending. Up to 127 EOLs can wait.
+	// Emitting one frees a slot for another on the same clock.
+	wire retry_eol        = line_finishes_run && !run_ready;
+	wire defer_eol        = retry_eol && pixel_valid &&
+	                        (deferred_eols != 7'd127 || emit_deferred_eol);
+	wire run_close_accept = run_close_request && (run_ready || defer_eol);
+
+	assign run_fifo_head = run_fifo[run_fifo_rd_ptr];
+	assign start_entry   = prefetch_valid ? prefetch_entry : run_fifo_head;
+	assign completed_run = '{eol: line_finishes_run, count: run_count, sample: run_sample};
 
 	always_ff @(posedge clk_sys) begin
-		if (reset) begin
-			token_valid <= 1'b0;
-			token_data <= 16'd0;
-			token_eol <= 1'b0;
-			run_valid <= 1'b0;
-			run_rgb <= 24'd0;
-			run_count <= 13'd0;
-			input_pixel_valid <= 1'b0;
-			input_rgb <= 24'd0;
-			input_line_end <= 1'b0;
-			run_fifo_used <= '0;
-			pending_valid <= 1'b0;
-			pending_entry <= '0;
-			for (int i=0; i<RUN_FIFO_DEPTH; i++) begin
-				run_fifo_entry[i] <= '0;
-			end
-			emit_state <= EMIT_IDLE;
-			emit_rgb <= 24'd0;
-			emit_count <= 13'd0;
-			emit_repeat_remaining <= 13'd0;
-			emit_eol <= 1'b0;
-			emit_literal_count_m1 <= 4'd0;
-			overflow <= 1'b0;
+		if (reset || frame_restart) begin
+			token_valid <=  1'b0;
+			token_data  <= 16'd0;
+			token_eol   <=  1'b0;
+			// Capture pixel zero while discarding outstanding work from the previous frame.
+			input_valid     <= !reset && pixel_valid;
+			input_sample    <= reset ? 16'd0 : canonicalize(canonical_in);
+			input_line_end  <=  1'b0;
+			run_valid       <=  1'b0;
+			run_sample      <= 16'd0;
+			run_count       <= 13'd0;
+			deferred_eols   <=  7'd0;
+			run_fifo_used   <=    '0;
+			run_fifo_rd_ptr <=    '0;
+			run_fifo_wr_ptr <=    '0;
+			pending_valid   <=  1'b0;
+			pending_entry   <=    '0;
+			prefetch_valid  <=  1'b0;
+			prefetch_entry  <=    '0;
+			emit_state      <= EMIT_IDLE;
+			emit_sample     <= 16'd0;
+			emit_remaining  <= 13'd0;
+			emit_eol        <=  1'b0;
+			if (reset) overflow <= 1'b0;
 		end else begin
-			input_pixel_valid <= pixel_valid;
-			input_rgb <= rgb_in;
-			input_line_end <= line_end;
+			input_valid    <= pixel_valid;
+			input_sample   <= canonicalize(canonical_in);
+			input_line_end <= line_end || (retry_eol && !pixel_valid);
 
-			if (token_valid && token_ready)
-				token_valid <= 1'b0;
+			if (token_valid && token_ready) token_valid <= 1'b0;
 
 			if (emit_busy && emit_can_write) begin
 				token_valid <= 1'b1;
 				case (emit_state)
-					EMIT_BLACK: begin
-						if (emit_repeat_remaining > 13'd4096) begin
-							token_data <= {4'hf, 12'hfff};
-							token_eol <= 1'b0;
-							emit_repeat_remaining <=
-								emit_repeat_remaining - 13'd4096;
+					EMIT_BLACK:  begin
+						token_data <= {3'd0, 2'b00, count_m1_2048(emit_remaining)};
+						if (emit_remaining > 13'd2048) begin
+							emit_remaining <= emit_remaining - 13'd2048;
+							token_eol      <= 1'b0;
 						end else begin
-							token_data <= {
-								4'hf,
-								count_m1_12(emit_repeat_remaining)
-							};
-							token_eol <= emit_eol;
 							emit_state <= EMIT_IDLE;
+							token_eol  <= emit_eol;
 						end
 					end
 
-					EMIT_INTENSITY: begin
-						token_data <= {
-							1'b0,
-							rgb_mask(emit_rgb),
-							emit_rgb[23:16] != 0 ? emit_rgb[23:16] :
-							emit_rgb[15:8]  != 0 ? emit_rgb[15:8] :
-							                         emit_rgb[7:0],
-							count_m1_4(first_count)
-						};
-						token_eol <=
-							(emit_repeat_remaining == 13'd0) &&
-							emit_eol;
-						if (emit_repeat_remaining != 13'd0)
-							emit_state <= EMIT_REPEAT;
-						else
+					EMIT_COLOR:  begin
+						token_data <= {1'b1, emit_sample[14:0]};
+						if (emit_remaining > 13'd1) begin
+							emit_remaining <= emit_remaining - 13'd1;
+							emit_state     <= EMIT_REPEAT;
+							token_eol      <= 1'b0;
+						end else begin
 							emit_state <= EMIT_IDLE;
-					end
-
-					EMIT_SPILL: begin
-						token_data <= {
-							1'b1,
-							spill_main_mask(emit_rgb),
-							spill_intensity(emit_rgb),
-							count_m1_4(first_count)
-						};
-						token_eol <=
-							(emit_repeat_remaining == 13'd0) &&
-							emit_eol;
-						if (emit_repeat_remaining != 13'd0)
-							emit_state <= EMIT_REPEAT;
-						else
-							emit_state <= EMIT_IDLE;
-					end
-
-					EMIT_LITERAL0: begin
-						token_data <= {
-							4'h0,
-							emit_rgb[23:16],
-							emit_literal_count_m1
-						};
-						token_eol <= 1'b0;
-						emit_state <= EMIT_LITERAL1;
-					end
-
-					EMIT_LITERAL1: begin
-						token_data <= emit_rgb[15:0];
-						token_eol <=
-							(emit_repeat_remaining == 13'd0) &&
-							emit_eol;
-						if (emit_repeat_remaining != 13'd0)
-							emit_state <= EMIT_REPEAT;
-						else
-							emit_state <= EMIT_IDLE;
+							token_eol  <= emit_eol;
+						end
 					end
 
 					EMIT_REPEAT: begin
-						if (emit_repeat_remaining > 13'd4096) begin
-							token_data <= {4'h8, 12'hfff};
-							token_eol <= 1'b0;
-							emit_repeat_remaining <=
-								emit_repeat_remaining - 13'd4096;
+						token_data <= {3'd0, 2'b01, count_m1_2048(emit_remaining)};
+						if (emit_remaining > 13'd2048) begin
+							emit_remaining <= emit_remaining - 13'd2048;
+							token_eol      <= 1'b0;
 						end else begin
-							token_data <= {
-								4'h8,
-								count_m1_12(emit_repeat_remaining)
-							};
-							token_eol <= emit_eol;
 							emit_state <= EMIT_IDLE;
+							token_eol  <= emit_eol;
 						end
 					end
 
-					default: begin
-						token_valid <= 1'b0;
-						token_data <= 16'd0;
-						token_eol <= 1'b0;
-						emit_state <= EMIT_IDLE;
+					default:     begin
+						token_valid <=  1'b0;
+						token_data  <= 16'd0;
+						token_eol   <=  1'b0;
+						emit_state  <= EMIT_IDLE;
 					end
 				endcase
 			end
 
-			if (run_fifo_pop) begin
-				start_emit(
-					run_fifo_head_rgb,
-					run_fifo_head_count,
-					run_fifo_head_eol
-				);
-				for (int i=0; i<RUN_FIFO_DEPTH-1; i++) begin
-					if (run_fifo_push && (run_fifo_push_idx == i[RUN_FIFO_AW-1:0]))
-						run_fifo_entry[i] <= pending_entry;
-					else
-						run_fifo_entry[i] <= run_fifo_entry[i+1];
-				end
-				if (run_fifo_push && (run_fifo_push_idx == RUN_FIFO_LAST))
-					run_fifo_entry[RUN_FIFO_DEPTH-1] <= pending_entry;
-			end else if (run_fifo_push) begin
-				run_fifo_entry[run_fifo_push_idx] <= pending_entry;
+			if (start_emit) begin
+				emit_sample    <= start_entry.sample;
+				emit_remaining <= start_entry.count;
+				emit_eol       <= start_entry.eol;
+				emit_state     <= (start_entry.sample == 0) ? EMIT_BLACK : EMIT_COLOR;
 			end
 
+			if (start_prefetch) prefetch_valid <= 1'b0;
+			if (run_fifo_pop) begin
+				if (!start_fifo_head) begin
+					prefetch_entry <= run_fifo_head;
+					prefetch_valid <= 1'b1;
+				end
+				run_fifo_rd_ptr <= run_fifo_rd_ptr + 1'b1;
+			end
+			if (run_fifo_push) begin
+				run_fifo[run_fifo_wr_ptr] <= pending_entry;
+				run_fifo_wr_ptr           <= run_fifo_wr_ptr + 1'b1;
+			end
 			case ({run_fifo_push, run_fifo_pop})
-				2'b10: run_fifo_used <= run_fifo_used + 1'b1;
-				2'b01: run_fifo_used <= run_fifo_used - 1'b1;
+				2'b10:   run_fifo_used <= run_fifo_used + 1'b1;
+				2'b01:   run_fifo_used <= run_fifo_used - 1'b1;
 				default: run_fifo_used <= run_fifo_used;
 			endcase
 
-			if (run_fifo_push)
-				pending_valid <= 1'b0;
-			if (run_close_request) begin
-				if (pending_ready) begin
-					pending_entry <= completed_run_entry;
-					pending_valid <= 1'b1;
-				end else begin
-					overflow <= 1'b1;
-				end
+			case ({defer_eol, emit_deferred_eol})
+				2'b10:   deferred_eols <= deferred_eols + 1'b1;
+				2'b01:   deferred_eols <= deferred_eols - 1'b1;
+				default: ;
+			endcase
+
+			// Emit deferred EOLs before the current run. One black pixel carries each EOL.
+			// After line_done, vfb_sdram_delay blanks the rest of that line.
+			// The next line_start takes priority over a late completion pulse.
+			if (pending_ready) begin
+				pending_valid <= emit_deferred_eol || run_close_request;
+				if (emit_deferred_eol)
+					pending_entry <= '{eol: 1'b1, count: 13'd1, sample: 16'd0};
+				else if (run_close_request)
+					pending_entry <= completed_run;
+			end
+			if (black_gap || (run_close_request && !run_ready)) overflow <= 1'b1;
+
+			if (line_finishes_run && run_close_accept) begin
+				run_valid <=  1'b0;
+				run_count <= 13'd0;
 			end
 
-			if (line_finishes_run) begin
-				if (run_close_accept) begin
-					run_valid <= 1'b0;
-					run_count <= 13'd0;
-				end
-			end
-
-			if (input_pixel_valid) begin
+			if (input_valid) begin
 				if (!run_valid) begin
-					run_valid <= 1'b1;
-					run_rgb <= input_rgb;
-					run_count <= 13'd1;
+					run_valid  <= 1'b1;
+					run_sample <= input_sample;
+					run_count  <= 13'd1;
 				end else if (pixel_extends_run) begin
-					run_count <= run_count + 13'd1;
+					run_count <= run_count + 1'b1;
+					if (black_gap) run_sample <= 16'd0;
 				end else begin
-					run_rgb <= input_rgb;
-					run_count <= 13'd1;
-					run_valid <= 1'b1;
+					run_valid  <= 1'b1;
+					run_sample <= input_sample;
+					run_count  <= 13'd1;
 				end
 			end
 		end
 	end
 
 endmodule
+
+`default_nettype wire

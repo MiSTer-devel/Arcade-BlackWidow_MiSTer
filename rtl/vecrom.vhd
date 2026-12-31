@@ -1,5 +1,3 @@
---Vector rom. Warning: roma is smaller and mirrored once.
-
 -- Black Widow arcade hardware implemented in an FPGA
 -- (C) 2012 Jeroen Domburg (jeroen AT spritesmods.com)
 -- 
@@ -47,11 +45,8 @@ architecture Behavioral of vecrom is
 
 begin
 
---136017-107.l7	2048	24576		0110 000000000000
---blank				2048	26624		0110 100000000000
---136017-108.mn7	4096	28672		0111 000000000000
---136017-109.np7	4096	32768		1000 000000000000
---136017-110.r7	4096	36864		1001 000000000000
+-- The MRA repeats the first 2 KiB ROM in the $6000 download slot.
+-- CPU addresses $2000-$27FF select vector RAM. ROM starts at $2800.
 
 
 rom_va_cs <= '1' when dn_addr(15 downto 12) = "0110"     else '0';
@@ -64,12 +59,10 @@ port map
 (
 	clock_a   => clk,
 	wren_a    => dn_wr and rom_va_cs,
-	--address_a => dn_addr(10 downto 0),
 	address_a => dn_addr(11 downto 0),
 	data_a    => dn_data,
 
 	clock_b   => clk,
-	--address_b => addr(10 downto 0),
 	address_b => addr(11 downto 0),
 	q_b       => dataa
 );	  
@@ -110,29 +103,7 @@ port map
 	q_b       => datad
 );	  
 
---	roma: entity work.rom_veca port map (
---		clock 	=> clk,
---		address 	=> addr(10 downto 0),
---		q 			=> dataa
---	);
---	romb: entity work.rom_vecb port map (
---		clock 	=> clk,
---		address 	=> addr(11 downto 0),
---		q 			=> datab
---	);
---	romc: entity work.rom_vecc port map (
---		clock 	=> clk,
---		address 	=> addr(11 downto 0),
---		q 			=> datac
---	);
---	romd: entity work.rom_vecd port map (
---		clock 	=> clk,
---		address 	=> addr(11 downto 0),
---		q 			=> datad
---	);
-
---Watch the weird inversion of romd and romb!
-	data <=	dataa	when addr(13 downto 12)="00" else  --Mirrors once.
+	data <=	dataa	when addr(13 downto 12)="00" else
 				datab when addr(13 downto 12)="01" else 
 				datac when addr(13 downto 12)="10" else 
 				datad when addr(13 downto 12)="11"

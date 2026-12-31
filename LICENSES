@@ -1,10 +1,14 @@
-Everything here is licensed under the GPLv3, except for:
-- bwidow/t65/* 
-- bwidow/roms/romgen_source/*
+See COPYING for the project license and the notices in the individual
+source files for the terms that apply to incorporated components.
 
-See the files itself for license. I copied them from the Asteroids source
-package as downloaded from FPGAArcade.com:
-http://fpgaarcade.com/ast_main.htm
+- Arcade-BlackWidow.sv and rtl/videodr0me_fb/vfb_sdram_core.sv carry
+  GPL-2.0-or-later notices.
+- See the headers in rtl/videodr0me_fb for the vector framebuffer licenses.
+- rtl/bwidow_top.vhd and rtl/pokey.vhd include the FPGAArcade redistribution
+  terms for source and synthesized forms.
+- See rtl/t65 for T65 credits and terms. This core uses Space Duel's
+  variant of version 315 (SzGy, April 2020), with changes to NMOS
+  branch addressing and RDY timing.
 
-Black Widow is (c) 1992 Atari. The game ROMS are too, so they haven't been included
-in this package.
+Black Widow (c) 1982 Atari. Game ROMs for Black Widow, Gravitar and
+Lunar Battle are not included.

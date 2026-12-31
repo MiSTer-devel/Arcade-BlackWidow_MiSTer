@@ -1,0 +1,86 @@
+Black Widow and Gravitar
+Analog vector generator
+========================
+
+Atari SP-234, second printing, sheets 8A through 10B.
+The same 136002-125 state PROM drives Black Widow, all three Gravitar
+revisions and the Lunar Battle prototype.
+
+Instruction fetch and register strobes
+--------------------------------------
+
+On sheet 8B, N3 routes the output of N5 to A7 of the state PROM at N4
+during normal operation. With HALT and GO low, A7 is high and selects
+the action page. OP2..OP0 select a group of 16 entries. The previous
+state supplies A3..A0. The PROM output selects the next state and feeds
+back into the following lookup in avg_prom_core.vhd.
+
+The CPU stores the low byte first. avg.vhd inverts the low address bit
+on AVG reads so the opcode arrives first. For a long vector the four
+latch operations occur in this order.
+
+    State   Latch    Byte
+    $9        1      Opcode and high Y bits
+    $8        0      Low Y bits
+    $B        3      Intensity modifier and high X bits
+    $A        2      Low X bits
+
+The CPU has priority on vector memory. Each fetch waits for the data
+and address of its own request. MAME's avgdvg.cpp reads memory directly.
+In the core, CPU access can delay a fetch. States $C..$F have ST2 set
+and can strobe registers during CPU access.
+
+    State   Strobe   Operation, depending on opcode
+    $C        0      Start normalization or save the return address
+    $D        1      Start binary scaling or adjust the stack pointer
+    $E        2      Load STAT or SCALE, or change the program counter
+    $F        3      Start drawing, center the beam or halt
+
+Beam speed and draw time
+------------------------
+
+On sheets 8A and 9A the displacement registers and timer shift once
+per 12.096 MHz master clock. Unlike MAME's loop in STROBE 0, the core
+advances one shift at a time. Each shift doubles both deflection rates
+and halves the remaining draw time. Normalization stops before either
+signed displacement would change sign.
+
+D7 holds the binary scale. A nonzero value loads C7 at STROBE 1 for
+one to seven additional timer shifts with the displacements held.
+With zero binary scale, normalization can continue past STROBE 1.
+A long vector (VCTR) uses 32768 minus the 15-bit timer value in master
+clocks. A short vector (SVEC) uses 256 minus the low byte.
+
+Linear scale changes the rate of deflection. On sheet 10A E8 supplies
+the scale byte to DAC D9. vector_drawer.vhd uses (256 - scale) / 256,
+consistent with Atari's VGMC16.MAC. At $FF this leaves 1/256 of full
+speed. MAME uses the one's complement of the scale byte, which gives
+zero at $FF. The digital integrator adds one step per draw clock on
+each axis and reports signed coordinates in eighths of a deflection unit.
+
+CENTER and stationary vectors
+-----------------------------
+
+CENTER follows $9, $8, $C, $F. It skips binary scaling. STROBE 0 starts
+normalizing Y and STROBE 3 starts a blank draw at the origin. With
+$8000, eight shifts fit between the two strobes, leaving 128 draw clocks.
+With $8040, Y reaches the sign limit after five shifts, leaving 1024.
+These durations exclude instruction fetch and sequencing.
+
+For a zero-displacement VCTR, eight shifts precede STROBE 1. Binary
+scale values 1 through 7 then give 64, 32, 16, 8, 4, 2 and 1 draw clocks.
+A zero-displacement SVEC already has all eight timer bits set after
+eight shifts and draws for one clock. The beam dwells at one location.
+
+Color and intensity
+-------------------
+
+On sheet 9B, /STATCLK clocks two registers. E6 holds the STAT intensity
+(DVY7..DVY4) and K10 holds the RGB color (DVY2..DVY0). A vector modifier
+of one selects the STAT intensity. The other modifier codes provide
+intensity directly. avg_prom_core.vhd represents these levels as
+multiples of 16 for STAT and 32 for a direct modifier.
+
+/DISRST clears both E6 and K10. The output latch H6 has /SA on pin 1.
+MAME 0.288 retains the stored intensity on vector reset. The core clears
+both STAT fields and the vector modifier.
