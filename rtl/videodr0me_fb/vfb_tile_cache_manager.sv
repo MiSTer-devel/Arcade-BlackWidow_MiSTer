@@ -1,156 +1,189 @@
 // ============================================================================
 // Tile cache manager for sparse vector pixel writes.
-// written 2026 by Videodr0me
+// Copyright (C) 2026 Videodr0me
+// SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Stores 8x8 tiles with an RGB mask, 4-bit draw-time phase, and 9-bit intensity.
-// Associative cache slots are flushed and filled in DDRAM bursts.
-// Clean tilemaps allow background clears without rewriting the framebuffer.
-// First writes to clean cached pixels bypass the repeated-pixel RMW pipeline.
+// Stores four Atari pixels per 64-bit word, sixteen words per 8x8 tile.
+// Associative slots are flushed and filled in DDRAM bursts. Clean tilemaps clear
+// the background without rewriting it.
 // ============================================================================
 
+`default_nettype none
+
 module vfb_tile_cache_manager #(
-	parameter TILE_SIZE = 8,
-	parameter CACHE_COUNT = 4
+	parameter integer BUFFER_COUNT = vfb_layout_pkg::VFB_BUFFER_COUNT,
+	parameter integer BUF_IDX_W    = $clog2(BUFFER_COUNT)
 ) (
-	input  logic clk_sys,
-	input  logic reset,
+	input  wire  clk_sys,
+	input  wire  reset,
+	output wire  reset_active,
 
-	input  logic [11:0] FB_WIDTH,
-	input  logic [11:0] FB_HEIGHT,
+	input wire [11:0] FB_HEIGHT,
 
-	// Rasterizer Interface
-	input  logic        pixel_valid,
+	// Rasterizer
+	input  wire         pixel_valid,
 	output logic        pixel_ready,
-	input  logic [15:0] pixel_tile_id,
-	input  logic [5:0]  pixel_offset, // 64 pixels per tile
-	input  logic [15:0] pixel_data,   // RGB[15:13], draw_idx[12:9], intensity[8:0]
+	input  wire  [15:0] pixel_tile_id,   // {tile_y, tile_x} for pixels, zero at EOF.
+	input  wire  [5:0]  pixel_offset,  // 64 pixels per tile
+	input  wire  [15:0] pixel_data,    // RGB mask, phase and Z, or frame_tick_clks at EOF
 
-	input  logic        eof_token,
-	input  logic        fifo_empty,
+	input  wire         eof_token,
+	input  wire  [3:0]  eof_frame_age,
 
-	// Buffer Controller Interface
-	output logic        eof_token_popped,
-	output logic [15:0] eof_frame_tick_clks_popped,
-	input  logic        flush_req,
-	output logic        flush_done,
-	input  logic        clear_req,
-	input  logic [1:0]  clear_buf_idx,
-	output logic        clear_done,
-	input  logic [1:0]  buf_draw,
-	input  logic [1:0]  buf_display,
-	input  logic        display_valid,
-	input  logic        has_draw_buf,
+	// Buffer controller
+	output logic                    eof_token_popped,
+	output logic [3:0]              eof_frame_age_popped,
+	output logic [15:0]             eof_tick_popped, eof_elapsed_popped,
+	input  wire                     flush_req,
+	output logic                    flush_done,
+	input  wire                     clear_req,
+	input  wire  [BUF_IDX_W-1:0]    clear_buf_idx,
+	output logic                    clear_done,
+	input  wire  [BUF_IDX_W-1:0]    buf_draw,
+	input  wire  [BUF_IDX_W-1:0]    buf_display,
+	input  wire                     display_valid,
+	input  wire                     draw_ready,
+	input  wire  [BUFFER_COUNT-1:0] buf_draw_hot,
 
-	// Arbiter Interface
-	// Cache Fill (Read)
+	// DDRAM fill
 	output logic        fill_ready,
-	input  logic        fill_grant,
+	input  wire         fill_grant,
 	output logic [28:0] fill_addr,
 	output logic [7:0]  fill_burstcnt,
-	input  logic [63:0] fill_data,
-	input  logic        fill_data_valid,
+	input  wire  [63:0] fill_data,
+	input  wire         fill_data_valid,
 
-	// Cache Flush (Write)
+	// DDRAM flush
 	output logic        flush_ready,
-	input  logic        flush_grant,
-	input  logic        flush_done_in,
+	input  wire         flush_grant,
+	input  wire         flush_done_in,
 	output logic [28:0] flush_addr,
 	output logic [7:0]  flush_burstcnt,
-	output logic [63:0] flush_din,         // Current beat data
-	output logic [7:0]  flush_be,          // Current beat byte enables
-	input  logic        flush_advance,     // Beat accepted, present next
+	output logic [63:0] flush_din,      // Current beat data
+	output logic [7:0]  flush_be,       // Current beat byte enables
+	input  wire         flush_advance,  // Beat accepted, present next
 
-	// Readout Interface (Dirty Map Query)
-	input  logic [15:0] display_tile_query,
-	output logic        display_tile_dirty,
+	// Readout tilemap
+	input  wire  [vfb_layout_pkg::VFB_TILEMAP_ADDR_W-1:0] display_tile_addr,
+	output logic                                          display_tile_dirty,
 
-	input  logic        arbiter_idle
+	// Compositor tilemap port. All maps are read in parallel; only the
+	// composing destination map may be written through this port.
+	input  wire  [vfb_layout_pkg::VFB_TILEMAP_ADDR_W-1:0] compose_tilemap_addr,
+	input  wire  [BUFFER_COUNT-1:0]                       compose_tilemap_write_hot,
+	input  wire                                           compose_tilemap_write_din,
+	output logic [BUFFER_COUNT-1:0]                       compose_tilemap_dout
 );
 
-	// Buffer Base Addresses
-	wire [28:0] buf_base [4];
-	assign buf_base[0] = 29'h06000000;
-	assign buf_base[1] = 29'h06110000;
-	assign buf_base[2] = 29'h06220000;
-	assign buf_base[3] = 29'h06330000;
+	import vfb_layout_pkg::*;
 
-	// Reset Extension (CDC)
+	localparam int CACHE_COUNT = 4;
+
+	// Delay the cache reset by two clk_sys stages.
+	// reset_active covers the input and both stages so the arbiter waits for the cache.
 	logic [1:0] rst_sync = 2'b11;
 	always_ff @(posedge clk_sys) rst_sync <= {rst_sync[0], reset};
-	wire rst_sys = rst_sync[1];
+	wire   rst_sys      = rst_sync[1];
+	assign reset_active = reset || (|rst_sync);
 
-	// Skid Buffer (Decouples Rasterizer from Cache Manager)
-	logic [38:0] s_data;
-	assign s_data = {eof_token, pixel_data, pixel_offset, pixel_tile_id};
+	logic  [63:0] pixel_offset_mask;
+	genvar        offset_bit;
+	generate
+		for (offset_bit = 0; offset_bit < 64;
+		     offset_bit = offset_bit + 1) begin : gen_pixel_offset_mask
+			localparam logic [5:0] OFFSET                        = offset_bit[5:0];
+			assign                 pixel_offset_mask[offset_bit] = (pixel_offset == OFFSET);
+		end
+	endgenerate
 
-	logic r_valid=0, r_valid_buf=0;
-	logic [38:0] r_data, r_data_buf;
-	logic [3:0]  r_offset_word, r_offset_word_buf;
-	logic [1:0]  r_offset_byte, r_offset_byte_buf;
-	logic [63:0] r_offset_mask, r_offset_mask_buf;
+	// Two-entry input buffer.
+	logic  [42:0] s_data;
+	assign        s_data = {eof_token, eof_frame_age, pixel_data, pixel_offset, pixel_tile_id};
 
-	logic s0_ready; // Driven by Cache Manager FSM
+	logic                          r_valid = 0, r_valid_buf = 0;
+	logic [42:0]                   r_data, r_data_buf;
+	(* maxfan = 16 *)
+	logic [3:0]                    r_offset_word;
+	(* maxfan = 16 *)
+	logic [1:0]                    r_offset_lane;
+	logic [3:0]                    r_offset_word_buf;
+	logic [1:0]                    r_offset_lane_buf;
+	logic [63:0]                   r_offset_mask, r_offset_mask_buf;
+	logic [VFB_TILEMAP_ADDR_W-1:0] r_tilemap_addr, r_tilemap_addr_buf;
+	logic [CACHE_COUNT-1:0]        r_hit_hot;
+	logic                          r_hit_valid;
 
-	logic load_primary, load_buffer, unload_buffer;
+	logic s0_ready; // Set by the cache controller.
+
+	logic  load_primary, load_buffer, unload_buffer;
 	assign load_primary  = pixel_ready && pixel_valid && (!r_valid || s0_ready) && !r_valid_buf;
 	assign load_buffer   = pixel_ready && pixel_valid && r_valid && !s0_ready;
 	assign unload_buffer = s0_ready && r_valid_buf;
 
-	// Backpressure to rasterizer
+	// Stop input when both entries are occupied.
 	assign pixel_ready = !r_valid_buf;
 
 	always_ff @(posedge clk_sys) begin
 		if (rst_sys) begin
-			r_valid <= 0;
+			r_valid     <= 0;
 			r_valid_buf <= 0;
 		end else begin
 			if (load_primary || unload_buffer) r_valid <= 1;
-			else if (s0_ready)               r_valid <= 0;
+			else if (s0_ready)                 r_valid <= 0;
 
-			if (load_buffer)   r_valid_buf <= 1;
+			if (load_buffer)        r_valid_buf <= 1;
 			else if (unload_buffer) r_valid_buf <= 0;
 
 			if (load_buffer) begin
-				r_data_buf <= s_data;
-				r_offset_word_buf <= pixel_offset[5:2];
-				r_offset_byte_buf <= pixel_offset[1:0];
-				r_offset_mask_buf <= 64'd1 << pixel_offset;
+				r_data_buf         <= s_data;
+				r_offset_word_buf  <= pixel_offset[5:2];
+				r_offset_lane_buf  <= pixel_offset[1:0];
+				r_offset_mask_buf  <= pixel_offset_mask;
+				r_tilemap_addr_buf <= vfb_linear_tile_addr(pixel_tile_id);
 			end
 			if (load_primary) begin
-				r_data <= s_data;
-				r_offset_word <= pixel_offset[5:2];
-				r_offset_byte <= pixel_offset[1:0];
-				r_offset_mask <= 64'd1 << pixel_offset;
+				r_data         <= s_data;
+				r_offset_word  <= pixel_offset[5:2];
+				r_offset_lane  <= pixel_offset[1:0];
+				r_offset_mask  <= pixel_offset_mask;
+				r_tilemap_addr <= vfb_linear_tile_addr(pixel_tile_id);
 			end else if (unload_buffer) begin
-				r_data <= r_data_buf;
-				r_offset_word <= r_offset_word_buf;
-				r_offset_byte <= r_offset_byte_buf;
-				r_offset_mask <= r_offset_mask_buf;
+				r_data         <= r_data_buf;
+				r_offset_word  <= r_offset_word_buf;
+				r_offset_lane  <= r_offset_lane_buf;
+				r_offset_mask  <= r_offset_mask_buf;
+				r_tilemap_addr <= r_tilemap_addr_buf;
 			end
 		end
 	end
 
-	logic        s0_valid;
-	logic        s0_eof;
-	logic [15:0] s0_pixel_data;
-	logic [3:0]  s0_offset_word;
-	logic [1:0]  s0_offset_byte;
-	logic [63:0] s0_offset_mask;
-	logic [15:0] s0_tile_id;
+	logic                          s0_valid;
+	logic                          s0_eof;
+	logic [3:0]                    s0_frame_age;
+	logic [15:0]                   s0_pixel_data;
+	logic [3:0]                    s0_offset_word;
+	logic [1:0]                    s0_offset_lane;
+	logic [63:0]                   s0_offset_mask;
+	logic [15:0]                   s0_tile_id;
+	logic [VFB_TILEMAP_ADDR_W-1:0] s0_tilemap_addr;
 
-	assign s0_valid = r_valid;
-	assign s0_eof = r_data[38];
-	assign s0_pixel_data = r_data[37:22];
-	assign s0_tile_id = r_data[15:0];
-	assign s0_offset_word = r_offset_word;
-	assign s0_offset_byte = r_offset_byte;
-	assign s0_offset_mask = r_offset_mask;
+	assign s0_valid        = r_valid;
+	assign s0_eof          = r_data[42];
+	assign s0_frame_age    = r_data[41:38];
+	assign s0_pixel_data   = r_data[37:22];
+	assign s0_tile_id      = r_data[15:0];
+	assign s0_offset_word  = r_offset_word;
+	assign s0_offset_lane  = r_offset_lane;
+	assign s0_offset_mask  = r_offset_mask;
+	assign s0_tilemap_addr = r_tilemap_addr;
 
-	// RMW State Machine Definition
+	// Read-modify-write states.
 	typedef enum logic [3:0] {
 		RMW_IDLE,
 		RMW_READ,
 		RMW_READ2,
+		RMW_ORDER,
+		RMW_BLEND,
 		RMW_WAIT_FILL,
 		RMW_WAIT_FILL_FINISH,
 		RMW_MODIFY,
@@ -160,59 +193,49 @@ module vfb_tile_cache_manager #(
 	} rmw_state_t;
 	rmw_state_t rmw_state;
 
+	wire [28:0] draw_buf_base = vfb_buffer_base(buf_draw);
 
+	logic [3:0] s1_offset_word;
+	logic [1:0] s1_offset_lane;
+	logic [1:0] s1_cache_idx;
+	logic [1:0] hit_idx;
 
+	logic       flush_active = 0;
+	logic [1:0] flush_active_idx;
+	logic       flush_active_is_eof = 0;  // Frame flush tag for the active burst.
+	logic       flush_contaminated  = 0;  // Active slot changed during its flush.
 
-	wire [28:0] draw_buf_base = buf_base[buf_draw];
-
-	// Local cache slots: CACHE_COUNT x 16 x 64-bit register-array entries.
-	// Combinational reads feed the hit/RMW and flush paths.
-	logic [3:0]  s1_offset_word;
-	logic [1:0]  s1_offset_byte;
-	logic [2:0]  s1_cache_idx;
-	logic [2:0]  hit_idx;
-	logic [63:0] rmw_read_word;
-
-	logic flush_active = 0;
-	logic [2:0] flush_active_idx;
-	logic flush_active_is_eof = 0; // Tracks if the active flush is an EOF flush
-	logic flush_contaminated = 0; // Tracks if the current flush burst had a concurrent write
-
-	// Shared registered write port. All cache writes queue parameters here;
-	// cache_ram updates one cycle later.
+	// Cache RAM writes take effect one clock after the write controls are registered.
 	logic        cache_wr_en [0:CACHE_COUNT-1];
-	logic        cache_wr_full [0:CACHE_COUNT-1];     // 1 = 64-bit full write (fill), 0 = 16-bit partial
+	logic        cache_wr_full [0:CACHE_COUNT-1];     // 1: full-word fill; 0: 16-bit pixel write
 	logic [3:0]  cache_wr_word [0:CACHE_COUNT-1];
-	logic [1:0]  cache_wr_byte [0:CACHE_COUNT-1];     // which 16-bit slice (partial only)
-	logic [15:0] cache_wr_data_16_q;                  // shared partial write data
+	logic [1:0]  cache_wr_lane [0:CACHE_COUNT-1];     // 16-bit lane within the word
+	logic [15:0] cache_wr_pixel_q;                    // shared partial write data
 	logic [63:0] cache_wr_data_64 [0:CACHE_COUNT-1];  // full write data (fill)
 
-	// Port A Address generation
-	logic [3:0] port_a_addr;
+	// Register one word index for all slots. RMW_READ loads each 64-bit word
+	// into cache_ram_out. RMW_READ2 selects the requested slot and pixel.
+	(* maxfan = 32 *) logic [3:0] cache_read_addr_q;
 
-	// Port A: Registered read output (one per slot, all read same word address)
 	logic [63:0] cache_ram_out [0:CACHE_COUNT-1];
 
+	// Each cache slot holds one 8x8 tile as sixteen 64-bit words.
 	(* ramstyle = "logic" *) logic [63:0] cache_ram [0:CACHE_COUNT-1][0:15];
 
-	// Cache RAM: CACHE_COUNT slots x 16 words x 64 bits.
 	always_ff @(posedge clk_sys) begin
 		for(int i=0; i<CACHE_COUNT; i++) begin
 			if (cache_wr_en[i]) begin
 				if (cache_wr_full[i]) begin
 					cache_ram[i][cache_wr_word[i]] <= cache_wr_data_64[i];
 				end else begin
-					if (cache_wr_byte[i] == 2'd0) cache_ram[i][cache_wr_word[i]][15:0] <= cache_wr_data_16_q;
-					if (cache_wr_byte[i] == 2'd1) cache_ram[i][cache_wr_word[i]][31:16] <= cache_wr_data_16_q;
-					if (cache_wr_byte[i] == 2'd2) cache_ram[i][cache_wr_word[i]][47:32] <= cache_wr_data_16_q;
-					if (cache_wr_byte[i] == 2'd3) cache_ram[i][cache_wr_word[i]][63:48] <= cache_wr_data_16_q;
+					cache_ram[i][cache_wr_word[i]][{cache_wr_lane[i], 4'b0000} +: 16] <=
+					    cache_wr_pixel_q;
 				end
 			end
 		end
 
-		// Port A Registered Read (Unconditional for all blocks)
 		for (int i=0; i<CACHE_COUNT; i++) begin
-			cache_ram_out[i] <= cache_ram[i][port_a_addr];
+			cache_ram_out[i] <= cache_ram[i][cache_read_addr_q];
 		end
 	end
 
@@ -221,41 +244,32 @@ module vfb_tile_cache_manager #(
 	logic [15:0] cache_tile_id [0:CACHE_COUNT-1];
 	logic [63:0] cache_bitmap [0:CACHE_COUNT-1];
 
-	// Hit/Miss Resolution
-	logic [7:0] cache_hit_hot;
-	logic       cache_hit;
-	logic       dirty_hit;
+	// Each bit selects one of the four tile slots.
+	logic [CACHE_COUNT-1:0] cache_hit_hot;
+	logic                   cache_hit;
+	logic                   dirty_hit;
 
-	logic [7:0] slot_dirty_hit;
+	logic [CACHE_COUNT-1:0] slot_dirty_hit;
 	always_comb begin
-		hit_idx = 0;
-		cache_hit_hot = 8'd0;
+		hit_idx        =  0;
+		slot_dirty_hit = '0;
 		for (int i=0; i<CACHE_COUNT; i++) begin
-			if (cache_valid[i] && (cache_tile_id[i] == s0_tile_id)) begin
-				cache_hit_hot[i] = 1'b1;
-				hit_idx = i[2:0];
-			end
-			slot_dirty_hit[i] = |(cache_bitmap[i] & s0_offset_mask);
+			if (cache_hit_hot[i]) hit_idx = i[1:0];
+			slot_dirty_hit[i] = cache_bitmap[i][{s0_offset_word, s0_offset_lane}];
 		end
 		cache_hit = |cache_hit_hot;
 
-		// The pixel offset is predecoded into a registered one-hot mask and
-		// tested against every slot bitmap in parallel.
+		// Test the requested pixel against each matching bitmap.
 		dirty_hit = |(cache_hit_hot & slot_dirty_hit);
 	end
 
-	// PLRU Logic (Pseudo-LRU)
-	logic [6:0] plru_state = 7'b0;
-	wire        sel_right_half = plru_state[0];
-	wire        sel_qtr = sel_right_half ? plru_state[2] : plru_state[1];
-	wire        sel_leaf = sel_right_half ?
-	                      (sel_qtr ? plru_state[6] : plru_state[5]) :
-	                      (sel_qtr ? plru_state[4] : plru_state[3]);
-	wire [2:0]  plru_victim_way = (CACHE_COUNT == 8) ? {sel_right_half, sel_qtr, sel_leaf} : {1'b0, sel_right_half, sel_qtr};
+	assign cache_hit_hot = r_hit_hot;
 
-	// Priority encoders for allocation and eviction
+	// Pseudo-LRU replacement.
+	logic [2:0] plru_state      = 3'b0;
+	wire  [1:0] plru_victim_way = {plru_state[0], plru_state[0] ? plru_state[2] : plru_state[1]};
 
-	// Stage 1: registered slot status vectors for eviction
+	// Register slot state before replacement selection.
 	logic [CACHE_COUNT-1:0] slot_dirty;
 
 	always_ff @(posedge clk_sys) begin
@@ -264,192 +278,73 @@ module vfb_tile_cache_manager #(
 		end
 	end
 
-	// Combinational allocation
-	logic [CACHE_COUNT-1:0] slot_avail;
-	logic [2:0] free_idx;
-	logic       has_free;
+	// Search from the PLRU victim with wraparound. The caller checks that the mask is nonempty.
+	function automatic [1:0] select_slot(input logic [3:0] mask, input logic [1:0] victim);
+		if (mask[victim])             select_slot = victim;
+		else if (mask[victim + 2'd1]) select_slot = victim + 2'd1;
+		else if (mask[victim + 2'd2]) select_slot = victim + 2'd2;
+		else                          select_slot = victim + 2'd3;
+	endfunction
+
+	// Register the selected free slot.
+	logic [CACHE_COUNT-1:0] slot_avail_d;
+	logic [1:0]             free_idx_d;
+	logic                   has_free_d;
+	logic [1:0]             free_idx_q;
+	logic                   has_free_q;
 
 	always_comb begin
 		for (int i=0; i<CACHE_COUNT; i++) begin
-			slot_avail[i] = (!cache_valid[i] || !cache_dirty[i]);
+			slot_avail_d[i] = (!cache_valid[i] || !cache_dirty[i]);
 		end
 
-		has_free = |slot_avail;
-		free_idx = plru_victim_way;
-
-		if (!slot_avail[plru_victim_way]) begin
-			if (CACHE_COUNT == 8) begin
-				if      (slot_avail[plru_victim_way + 3'd1]) free_idx = plru_victim_way + 3'd1;
-				else if (slot_avail[plru_victim_way + 3'd2]) free_idx = plru_victim_way + 3'd2;
-				else if (slot_avail[plru_victim_way + 3'd3]) free_idx = plru_victim_way + 3'd3;
-				else if (slot_avail[plru_victim_way + 3'd4]) free_idx = plru_victim_way + 3'd4;
-				else if (slot_avail[plru_victim_way + 3'd5]) free_idx = plru_victim_way + 3'd5;
-				else if (slot_avail[plru_victim_way + 3'd6]) free_idx = plru_victim_way + 3'd6;
-				else                                         free_idx = plru_victim_way + 3'd7;
-			end else begin // CACHE_COUNT == 4
-				if      (slot_avail[(plru_victim_way + 3'd1) & 3'd3]) free_idx = (plru_victim_way + 3'd1) & 3'd3;
-				else if (slot_avail[(plru_victim_way + 3'd2) & 3'd3]) free_idx = (plru_victim_way + 3'd2) & 3'd3;
-				else                                                  free_idx = (plru_victim_way + 3'd3) & 3'd3;
-			end
-		end
+		has_free_d = |slot_avail_d;
+		free_idx_d = select_slot(slot_avail_d, plru_victim_way);
 	end
 
-	// Stage 2: Registered priority encoder outputs (Eviction)
-	logic [2:0] lru_dirty_idx;
+	// Registered eviction priority-encoder outputs.
+	logic [1:0] lru_dirty_idx;
 	logic       has_lru_dirty;
 
 	always_ff @(posedge clk_sys) begin
 		has_lru_dirty <= |slot_dirty;
-		lru_dirty_idx <= plru_victim_way;
-
-		// If the PLRU victim is not dirty, pick the next dirty slot around
-		// the same position.
-		if (!slot_dirty[plru_victim_way]) begin
-			if (CACHE_COUNT == 8) begin
-				if      (slot_dirty[plru_victim_way + 3'd1]) lru_dirty_idx <= plru_victim_way + 3'd1;
-				else if (slot_dirty[plru_victim_way + 3'd2]) lru_dirty_idx <= plru_victim_way + 3'd2;
-				else if (slot_dirty[plru_victim_way + 3'd3]) lru_dirty_idx <= plru_victim_way + 3'd3;
-				else if (slot_dirty[plru_victim_way + 3'd4]) lru_dirty_idx <= plru_victim_way + 3'd4;
-				else if (slot_dirty[plru_victim_way + 3'd5]) lru_dirty_idx <= plru_victim_way + 3'd5;
-				else if (slot_dirty[plru_victim_way + 3'd6]) lru_dirty_idx <= plru_victim_way + 3'd6;
-				else                                         lru_dirty_idx <= plru_victim_way + 3'd7;
-			end else begin // CACHE_COUNT == 4
-				if      (slot_dirty[(plru_victim_way + 3'd1) & 3'd3]) lru_dirty_idx <= (plru_victim_way + 3'd1) & 3'd3;
-				else if (slot_dirty[(plru_victim_way + 3'd2) & 3'd3]) lru_dirty_idx <= (plru_victim_way + 3'd2) & 3'd3;
-				else                                                  lru_dirty_idx <= (plru_victim_way + 3'd3) & 3'd3;
-			end
-		end
+		lru_dirty_idx <= select_slot(slot_dirty, plru_victim_way);
 	end
 
-	// Tile Dirty Background Map (per quad-buffer)
-	// The largest mode is 184 x 135 tiles. A fixed 192-tile stride provides
-	// cheap shift/add addressing and fits all four maps in 32K entries each.
-	localparam TILEMAP_STRIDE = 192;
-	localparam TILEMAP_ADDR_W = 15;
-	localparam TILEMAP_DEPTH = 1 << TILEMAP_ADDR_W;
-
-	function [TILEMAP_ADDR_W-1:0] linear_tile_addr(input [15:0] tile_id);
-		logic [15:0] row_base;
-		begin
-			row_base = ({8'd0, tile_id[15:8]} << 7)
-			         + ({8'd0, tile_id[15:8]} << 6);
-			linear_tile_addr = row_base[TILEMAP_ADDR_W-1:0]
-			                 + {{(TILEMAP_ADDR_W-8){1'b0}}, tile_id[7:0]};
-		end
-	endfunction
-
-	logic [TILEMAP_ADDR_W-1:0] buf_tilemap_addr [4];
-	logic        buf_tilemap_we [4];
-	logic        buf_tilemap_din [4];
-	logic        buf_tilemap_dout [4];
-
-	genvar g;
-	generate
-		for (g = 0; g < 4; g++) begin : gen_dirty_ram
-			(* ramstyle = "no_rw_check, M10K" *) logic buf_tilemap [0:TILEMAP_DEPTH-1];
-
-			always_ff @(posedge clk_sys) begin
-				if (buf_tilemap_we[g]) begin
-					buf_tilemap[buf_tilemap_addr[g]] <= buf_tilemap_din[g];
-				end
-				buf_tilemap_dout[g] <= buf_tilemap[buf_tilemap_addr[g]];
-			end
-		end
-	endgenerate
-
-	// Clearer state
-	logic [TILEMAP_ADDR_W-1:0] bg_clear_tile;
-	logic [1:0]  active_clear_buf;
-
-	typedef enum logic [1:0] {
-		CLEAR_INIT,
-		CLEAR_IDLE,
-		CLEAR_PROCESS,
-		CLEAR_WAIT_FINISH
-	} clear_state_t;
-	clear_state_t clear_state = CLEAR_INIT;
-
-	logic clearer_init_done = 0;
-	always_ff @(posedge clk_sys) begin
-		if (rst_sys) clearer_init_done <= 0;
-		else if (!clearer_init_done && clear_state != CLEAR_INIT)
-			clearer_init_done <= 1;
-	end
-
-	// Mode-dependent clear limit. FB_HEIGHT changes only as part of a
-	// framebuffer mode reset.
-	localparam [8:0]  TILE_ROWS_DEFAULT      = 9'd60;     // 480p
-	localparam [15:0] TILEMAP_ENTRIES_DEFAULT = 16'd11520; // 60 * 192
-	localparam [TILEMAP_ADDR_W-1:0] TILEMAP_MAX_DEFAULT = 15'd11519;
-
-	logic [8:0] tile_rows_r = TILE_ROWS_DEFAULT;
-	logic [15:0] tilemap_entries_r = TILEMAP_ENTRIES_DEFAULT;
-	logic [TILEMAP_ADDR_W-1:0] tilemap_max = TILEMAP_MAX_DEFAULT;
-
-	always_ff @(posedge clk_sys) begin
-		if (rst_sys) begin
-			tile_rows_r       <= TILE_ROWS_DEFAULT;
-			tilemap_entries_r <= TILEMAP_ENTRIES_DEFAULT;
-			tilemap_max       <= TILEMAP_MAX_DEFAULT;
-		end else begin
-			tile_rows_r       <= 9'((FB_HEIGHT + 12'd7) >> 3);
-			tilemap_entries_r <= ({7'd0, tile_rows_r} << 7)
-			                   + ({7'd0, tile_rows_r} << 6);
-			tilemap_max       <= tilemap_entries_r[TILEMAP_ADDR_W-1:0] - 1'b1;
-		end
-	end
+	logic clearer_init_done;
+	wire  draw_tile_dirty;
 
 	logic [15:0] s1_pixel_data;
 	logic [15:0] s1_tile_id;
-	logic [2:0]  s1_alloc_idx;
+	logic [1:0]  s1_alloc_idx;
 	logic [63:0] s1_offset_mask_reg;
 
-	// Latch eviction target index so invalidation uses a
-	// stable index even if lru_dirty_idx changes before flush_grant.
-	logic [2:0]  flush_evict_idx;
+	// Keep the selected slot fixed while waiting for DDRAM.
+	logic [1:0] flush_evict_idx;
 
-	// Pipelined LRU Update Stage
-	logic       s1_lru_en = 0;
-	logic [2:0] s1_lru_idx = 0;
+	// Update replacement history.
+	logic       s1_lru_en  = 0;
+	logic [1:0] s1_lru_idx = 0;
 
 	always_ff @(posedge clk_sys) begin
 		if (rst_sys) begin
-			plru_state <= 7'b0;
+			plru_state <= 3'b0;
 		end else if (s1_lru_en) begin
-			if (CACHE_COUNT == 8) begin
-				plru_state[0] <= ~s1_lru_idx[2];
-				if (s1_lru_idx[2] == 1'b0) begin
-					plru_state[1] <= ~s1_lru_idx[1];
-					if (s1_lru_idx[1] == 1'b0) plru_state[3] <= ~s1_lru_idx[0];
-					else                       plru_state[4] <= ~s1_lru_idx[0];
-				end else begin
-					plru_state[2] <= ~s1_lru_idx[1];
-					if (s1_lru_idx[1] == 1'b0) plru_state[5] <= ~s1_lru_idx[0];
-					else                       plru_state[6] <= ~s1_lru_idx[0];
-				end
-			end else begin // CACHE_COUNT == 4
-				plru_state[0] <= ~s1_lru_idx[1];
-				if (s1_lru_idx[1] == 1'b0) plru_state[1] <= ~s1_lru_idx[0];
-				else                       plru_state[2] <= ~s1_lru_idx[0];
-			end
+			plru_state[0] <= ~s1_lru_idx[1];
+			if (s1_lru_idx[1] == 1'b0) plru_state[1] <= ~s1_lru_idx[0];
+			else                       plru_state[2] <= ~s1_lru_idx[0];
 		end
 	end
 
-
-	// S2 pipeline: cached pixel extraction, registered in RMW_READ2.
+	// Select the cached pixel after the RAM read.
 	logic [15:0] s2_cached_pixel;
 	always_ff @(posedge clk_sys) begin
 		if (rmw_state == RMW_READ2) begin
-			case (s1_offset_byte)
-				2'b00: s2_cached_pixel <= cache_ram_out[s1_cache_idx][15:0];
-				2'b01: s2_cached_pixel <= cache_ram_out[s1_cache_idx][31:16];
-				2'b10: s2_cached_pixel <= cache_ram_out[s1_cache_idx][47:32];
-				2'b11: s2_cached_pixel <= cache_ram_out[s1_cache_idx][63:48];
-			endcase
+			s2_cached_pixel <= cache_ram_out[s1_cache_idx][{s1_offset_lane, 4'b0000} +: 16];
 		end
 	end
 
-	// Blending Logic (consumes s2_cached_pixel, available in RMW_MODIFY)
+	// RMW_ORDER registers the channel sums. RMW_BLEND selects the pixel for RMW_MODIFY.
 	wire [2:0] c_old = s2_cached_pixel[15:13];
 	wire [2:0] c_new = s1_pixel_data[15:13];
 	wire [8:0] z_old = s2_cached_pixel[8:0];
@@ -483,8 +378,9 @@ module vfb_tile_cache_manager #(
 	assign g_sum = soft_cross_channel(c_old[1], c_new[1], z_old, z_new, z_soft_overlap);
 	assign b_sum = soft_cross_channel(c_old[0], c_new[0], z_old, z_new, z_soft_overlap);
 
+	logic [9:0] blend_r_q, blend_g_q, blend_b_q;
 	logic [11:0] total_energy;
-	assign total_energy = r_sum + g_sum + b_sum;
+	assign total_energy = blend_r_q + blend_g_q + blend_b_q;
 
 	logic [2:0] c_out;
 	assign c_out = c_old | c_new;
@@ -500,342 +396,299 @@ module vfb_tile_cache_manager #(
 	end
 
 	logic [8:0] final_z;
-	assign final_z = (z_out_full > 11'd511) ? 9'd511 : z_out_full[8:0];
+	assign final_z = (z_out_full > 12'd511) ? 9'd511 : z_out_full[8:0];
 
 	logic [15:0] blended_pixel;
 	assign blended_pixel = {c_out, s1_pixel_data[12:9], final_z};
+	logic [15:0] write_pixel_q;
 
-	// Controller Flush Signals
-	logic flush_all = 0;
-	logic [2:0] eof_flush_idx = 0;
-	logic flush_done_out = 0;
-	assign flush_done = flush_done_out;
+	logic        flush_all                  = 0;
+	logic  [1:0] eof_flush_idx              = 0;
+	logic        flush_done_out             = 0;
+	assign       flush_done                 = flush_done_out;
+	wire         normal_flush_releases_slot = flush_done_in && !flush_all && !flush_contaminated &&
+	                                          !cache_wr_en[flush_active_idx];
 
-	// Flush beat counter owned by cache manager, advanced by arbiter.
+	always_ff @(posedge clk_sys) begin
+		if (rst_sys) begin
+			has_free_q <= 1'b0;
+			free_idx_q <= 2'd0;
+		end else if (normal_flush_releases_slot) begin
+			// Make the released slot visible without issuing another eviction
+			// while the registered metadata catches up.
+			has_free_q <= 1'b1;
+			free_idx_q <= flush_active_idx;
+		end else begin
+			has_free_q <= has_free_d;
+			free_idx_q <= free_idx_d;
+		end
+	end
+
 	logic [3:0] flush_beat_int = 0;
 
-	// Flush Read Index Selection
-	wire [2:0] flush_read_idx = flush_active ? flush_active_idx :
-	                            flush_all ? eof_flush_idx : flush_evict_idx;
+	wire [1:0] flush_read_idx = flush_active ? flush_active_idx : flush_evict_idx;
 
-	// Flush data path:
-	// Pre-read both current beat and next beat into registers every cycle.
-	// A registered prev_advance flag selects which one to present.
-	logic [63:0] flush_data_cur;    // Registered: cache_ram[idx][flush_beat_int]
-	logic [63:0] flush_data_nxt;    // Registered: cache_ram[idx][flush_beat_int + 1]
-	logic [3:0]  flush_beat_pipe;   // Registered: flush_beat_int
-	logic        prev_advance = 0;  // Registered: flush_advance from previous cycle
+	// Preload words 0/1 and per-slot word 2 while arbitration is pending.
+	// Accepted beats advance registered words; stalls hold the output word.
+	logic [63:0] flush_data_cur;
+	logic [63:0] flush_data_nxt;
+	logic [63:0] flush_bitmap_reg;
+	logic [63:0] flush_prefetch_q [0:CACHE_COUNT-1];
+	(* preserve, dont_merge *)
+	logic [15:0] flush_fetch_hot_q [0:CACHE_COUNT-1];
+	wire  [63:0] flush_fetch_data [0:CACHE_COUNT-1];
+
+	genvar flush_slot, flush_bit, flush_word;
+	generate
+		for (flush_slot = 0; flush_slot < CACHE_COUNT; flush_slot++) begin : flush_word_select
+			for (flush_bit = 0; flush_bit < 64; flush_bit++) begin : data_bit
+				wire [15:0] selected_bits;
+				for (flush_word = 0; flush_word < 16; flush_word++) begin : word_bit
+					assign selected_bits[flush_word] =
+					    cache_ram[flush_slot][flush_word][flush_bit] &
+					    flush_fetch_hot_q[flush_slot][flush_word];
+				end
+				assign flush_fetch_data[flush_slot][flush_bit] = |selected_bits;
+			end
+		end
+	endgenerate
 
 	always_ff @(posedge clk_sys) begin
-		flush_data_cur  <= cache_ram[flush_read_idx][flush_beat_int];
-		flush_data_nxt  <= cache_ram[flush_read_idx][flush_beat_int + 4'd1];
-		flush_beat_pipe <= flush_beat_int;
-		prev_advance    <= flush_advance;
+		if (flush_advance) begin
+			flush_data_cur <= flush_data_nxt;
+			flush_data_nxt <= flush_prefetch_q[flush_read_idx];
+			for (int i = 0; i < CACHE_COUNT; i++) begin
+				flush_prefetch_q[i] <= flush_fetch_data[i];
+				// After accepting beat N, rotate the one-hot selector to word N+4 (mod 16)
+				// so each bit packs into its local FF ALM instead of a shared comparator LUT.
+				flush_fetch_hot_q[i] <= {flush_fetch_hot_q[i][14:0], flush_fetch_hot_q[i][15]};
+			end
+		end else if (flush_ready && !flush_active) begin
+			flush_bitmap_reg <= cache_bitmap[flush_evict_idx];
+			flush_data_cur   <= cache_ram[flush_evict_idx][4'd0];
+			flush_data_nxt   <= cache_ram[flush_evict_idx][4'd1];
+			for (int i = 0; i < CACHE_COUNT; i++) begin
+				flush_prefetch_q[i]  <= cache_ram[i][4'd2];
+				flush_fetch_hot_q[i] <= 16'h0008;
+			end
+		end
 	end
-
-	// If we advanced last cycle, the current register is stale; use pre-read next.
-	wire [63:0] unmasked_flush_data = prev_advance ? flush_data_nxt : flush_data_cur;
-	wire [3:0]  active_flush_beat   = prev_advance ? (flush_beat_pipe + 4'd1) : flush_beat_pipe;
-
-	logic [63:0] flush_bitmap_reg;
 
 	// Flush masking initializes unwritten pixels to zero.
-	assign flush_din = {
-		flush_bitmap_reg[{active_flush_beat, 2'd3}] ? unmasked_flush_data[63:48] : 16'd0,
-		flush_bitmap_reg[{active_flush_beat, 2'd2}] ? unmasked_flush_data[47:32] : 16'd0,
-		flush_bitmap_reg[{active_flush_beat, 2'd1}] ? unmasked_flush_data[31:16] : 16'd0,
-		flush_bitmap_reg[{active_flush_beat, 2'd0}] ? unmasked_flush_data[15:0]  : 16'd0
-	};
+	assign flush_din = {flush_bitmap_reg[{flush_beat_int, 2'd3}] ? flush_data_cur[63:48] : 16'd0,
+	                    flush_bitmap_reg[{flush_beat_int, 2'd2}] ? flush_data_cur[47:32] : 16'd0,
+	                    flush_bitmap_reg[{flush_beat_int, 2'd1}] ? flush_data_cur[31:16] : 16'd0,
+	                    flush_bitmap_reg[{flush_beat_int, 2'd0}] ? flush_data_cur[15:0] : 16'd0};
 
-	// Flush Burst Count: always 16 beats per tile
+	// Each tile is sixteen 64-bit words.
 	assign flush_burstcnt = 8'd16;
 
-	// Flush BE: ALWAYS write full 64-bit words (0xFF) to ensure initialization
+	// Write the complete 64-bit word; pixels absent from the bitmap are written as zero.
 	assign flush_be = 8'hFF;
 
-	// Fill Beat Counter: owned by cache manager
-	logic [3:0] fill_beat_int = 0;
-	assign fill_burstcnt = 8'd16;
+	logic  [3:0] fill_beat_int =     0;
+	assign       fill_burstcnt = 8'd16;
 
-	// Port A Address generation
-	always_comb begin
-		if (rmw_state == RMW_IDLE) port_a_addr = s0_offset_word;
-		else port_a_addr = s1_offset_word;
-	end
+	always_ff @(posedge clk_sys)
+		cache_read_addr_q <= (rmw_state == RMW_IDLE) ? s0_offset_word : s1_offset_word;
 
-	// Port A: Registered read output (one per slot, all read same word address)
-	// S1 pipeline: draw-buffer dirty bit
-	// buf_tilemap_dout is synchronous, so s1_dirty_valid makes the FSM wait one
-	// cycle before predecoding the requested tile's clean/dirty state.
+	// Synchronous tilemap lookup status for a cache miss.
 	logic s1_dirty_valid = 0;
-	logic s1_tile_clean = 0;
+	logic s1_tile_clean  = 0;
 
-	// Pipeline buf_display to match the 1-cycle latency of the M10K BRAMs
-	logic [1:0] buf_display_d1;
-	always_ff @(posedge clk_sys) begin
-		buf_display_d1 <= buf_display;
-	end
+	logic [VFB_TILEMAP_ADDR_W-1:0] s1_tilemap_addr;
+	logic [VFB_TILEMAP_ADDR_W-1:0] rmw_tilemap_addr_q;
+	logic                          rmw_tilemap_mark_q;
+	wire  [VFB_TILEMAP_ADDR_W-1:0] draw_tilemap_addr = rmw_tilemap_mark_q ? rmw_tilemap_addr_q
+	                                                                      : s0_tilemap_addr;
 
-	// Force clean during CLEAR_INIT
-	assign display_tile_dirty = (clearer_init_done && display_valid) ? buf_tilemap_dout[buf_display_d1] : 1'b0;
+	vfb_dirty_maps #(
+		.BUFFER_COUNT(BUFFER_COUNT),
+		.BUF_IDX_W(BUF_IDX_W)
+	) dirty_maps (
+		.clk_sys(clk_sys), .rst_sys(rst_sys), .FB_HEIGHT(FB_HEIGHT),
+		.clearer_init_done(clearer_init_done),
+		.clear_req(clear_req), .clear_buf_idx(clear_buf_idx), .clear_done(clear_done),
+		.buf_draw(buf_draw), .buf_draw_hot(buf_draw_hot),
+		.draw_tilemap_addr(draw_tilemap_addr), .draw_mark(rmw_tilemap_mark_q),
+		.draw_tile_dirty(draw_tile_dirty),
+		.buf_display(buf_display), .display_valid(display_valid),
+		.display_tile_addr(display_tile_addr), .display_tile_dirty(display_tile_dirty),
+		.compose_tilemap_addr(compose_tilemap_addr),
+		.compose_tilemap_write_hot(compose_tilemap_write_hot),
+		.compose_tilemap_write_din(compose_tilemap_write_din),
+		.compose_tilemap_dout(compose_tilemap_dout)
+	);
 
-	logic [TILEMAP_ADDR_W-1:0] s1_tilemap_addr;
-	logic [TILEMAP_ADDR_W-1:0] draw_tilemap_addr;
-	logic        draw_we;
-	logic        draw_din;
-	logic [TILEMAP_ADDR_W-1:0] rmw_tilemap_addr_q;
-	logic        rmw_tilemap_mark_q;
-
+	// Match cache tags before selecting the next input entry.
+	logic [CACHE_COUNT-1:0] primary_tag_match_hot;
+	logic [CACHE_COUNT-1:0] buffered_tag_match_hot;
+	logic [CACHE_COUNT-1:0] current_tag_match_hot;
 	always_comb begin
-		draw_tilemap_addr = linear_tile_addr(s0_tile_id);
-		draw_we = 0;
-		draw_din = 0;
-
-		if (rmw_tilemap_mark_q) begin
-			draw_tilemap_addr = rmw_tilemap_addr_q;
-			draw_we = 1;
-			draw_din = 1;
-		end else if (rmw_state == RMW_WAIT_DIRTY_BIT && s1_dirty_valid && has_free && s1_tile_clean) begin
-			draw_tilemap_addr = s1_tilemap_addr;
-			draw_we = 1;
-			draw_din = 1;
-		end else if (rmw_state == RMW_IDLE && s0_valid) begin
-			// Present the candidate tile to the dirty map so a miss can sample
-			// the existing dirty bit. Do not write on cache hits here: fast misses
-			// mark the tile dirty after the existing bit is consumed, and dirty/RMW
-			// paths mark it in RMW_MODIFY.
-			draw_tilemap_addr = linear_tile_addr(s0_tile_id);
-		end else if (rmw_state == RMW_WAIT_DIRTY_BIT) begin
-			draw_tilemap_addr = s1_tilemap_addr;
+		primary_tag_match_hot  = '0;
+		buffered_tag_match_hot = '0;
+		current_tag_match_hot  = '0;
+		for (int i=0; i<CACHE_COUNT; i++) begin
+			primary_tag_match_hot[i]  = cache_valid[i] && (cache_tile_id[i] == pixel_tile_id);
+			buffered_tag_match_hot[i] = cache_valid[i] && (cache_tile_id[i] == r_data_buf[15:0]);
+			current_tag_match_hot[i]  = cache_valid[i] && (cache_tile_id[i] == s0_tile_id);
 		end
 	end
 
-	logic [7:0] tilemap_collision_cnt = 0;
-	always_ff @(posedge clk_sys) begin
-		if (rst_sys) tilemap_collision_cnt <= 0;
-		else begin
-			if (clearer_init_done) begin
-				if ((buf_display == active_clear_buf && clear_state == CLEAR_PROCESS) ||
-					(buf_display == buf_draw && has_draw_buf) ||
-					(active_clear_buf == buf_draw && clear_state == CLEAR_PROCESS && has_draw_buf)) begin
-					tilemap_collision_cnt <= tilemap_collision_cnt + 1'b1;
-				end
-			end
-		end
-	end
+	wire fast_tag_allocation = (rmw_state == RMW_WAIT_DIRTY_BIT) && s1_dirty_valid && has_free_q &&
+	                           s1_tile_clean;
+	wire fill_tag_allocation = (rmw_state == RMW_WAIT_FILL) && fill_data_valid &&
+	                           (fill_beat_int == 4'd15);
+	wire tag_map_unstable    = (rmw_state == RMW_FLUSH_ALL) || fast_tag_allocation ||
+	                           fill_tag_allocation;
 
-	always_comb begin
-		for (int i=0; i<4; i++) begin
-			buf_tilemap_we[i] = 0;
-			buf_tilemap_addr[i] = 0;
-			buf_tilemap_din[i] = 0;
-		end
+	// draw_ready can lag a buffer handoff by one clock. The flush state
+	// holds off new cache writes until flush_req drops and RMW_IDLE resumes.
+	assign s0_ready = (rmw_state == RMW_IDLE) && clearer_init_done && draw_ready && !flush_req &&
+	                  (!s0_valid || r_hit_valid);
 
-		if (!clearer_init_done) begin
-			for (int i=0; i<4; i++) begin
-				buf_tilemap_addr[i] = bg_clear_tile;
-				buf_tilemap_din[i] = 0;
-				buf_tilemap_we[i] = 1;
-			end
-		end else begin
-			for (int i=0; i<4; i++) begin
-				automatic logic is_display = display_valid && (buf_display == i[1:0]);
-				automatic logic is_clear   = (clear_state == CLEAR_PROCESS && active_clear_buf == i[1:0]);
-				automatic logic is_draw    = has_draw_buf && (buf_draw == i[1:0]);
-
-				if (is_display) begin
-					buf_tilemap_addr[i] = linear_tile_addr(display_tile_query);
-				end else if (is_clear) begin
-					buf_tilemap_addr[i] = bg_clear_tile;
-					if (clear_state == CLEAR_PROCESS) begin
-						buf_tilemap_we[i] = 1;
-						buf_tilemap_din[i] = 0;
-					end
-				end else if (is_draw) begin
-					buf_tilemap_addr[i] = draw_tilemap_addr;
-					if (has_draw_buf) begin
-						buf_tilemap_we[i] = draw_we;
-						buf_tilemap_din[i] = draw_din;
-					end
-				end
-			end
-		end
-	end
-
-	// Clear buf_tilemap FSM
 	always_ff @(posedge clk_sys) begin
 		if (rst_sys) begin
-			clear_state <= CLEAR_INIT;
-			bg_clear_tile <= 0;
-			clear_done <= 0;
-			active_clear_buf <= 2'd0;
-		end else begin
-			case (clear_state)
-				CLEAR_INIT: begin
-					if (bg_clear_tile == TILEMAP_ADDR_W'(TILEMAP_DEPTH-1)) begin
-						clear_state <= CLEAR_IDLE;
-						bg_clear_tile <= 0;
-					end else begin
-						bg_clear_tile <= bg_clear_tile + 1'b1;
-					end
-				end
-
-				CLEAR_IDLE: begin
-					if (clear_req) begin
-						bg_clear_tile <= 0;
-						active_clear_buf <= clear_buf_idx;  // Latch: stable for entire sweep
-						clear_state <= CLEAR_PROCESS;
-					end
-				end
-
-				CLEAR_PROCESS: begin
-					if (bg_clear_tile >= tilemap_max) clear_state <= CLEAR_WAIT_FINISH;
-					else bg_clear_tile <= bg_clear_tile + 1'b1;
-				end
-
-				CLEAR_WAIT_FINISH: begin
-					// 4-phase handshake: keep clear_done HIGH until the
-					// Buffer Controller acknowledges by dropping clear_req.
-					if (!clear_req) begin
-						clear_done  <= 0;
-						clear_state <= CLEAR_IDLE;
-					end else begin
-						clear_done <= 1;
-					end
-				end
-			endcase
+			r_hit_hot   <=   '0;
+			r_hit_valid <= 1'b0;
+		end else if (tag_map_unstable) begin
+			r_hit_valid <= 1'b0;
+		end else if (load_primary) begin
+			r_hit_hot   <= primary_tag_match_hot;
+			r_hit_valid <= 1'b1;
+		end else if (unload_buffer) begin
+			r_hit_hot   <= buffered_tag_match_hot;
+			r_hit_valid <= 1'b1;
+		end else if (r_valid && !r_hit_valid) begin
+			r_hit_hot   <= current_tag_match_hot;
+			r_hit_valid <= 1'b1;
+		end else if (s0_ready && r_valid) begin
+			r_hit_valid <= 1'b0;
 		end
 	end
 
-	// RMW pipeline control signals
-	// In IDLE, accept pixels when initialized and no flush request is active.
-	logic manager_ready = 0;
-	always_ff @(posedge clk_sys) begin
-		manager_ready <= has_draw_buf && clearer_init_done;
-	end
-
-	assign s0_ready = (rmw_state == RMW_IDLE) && manager_ready && !flush_req;
-
-	// RMW + Flush + Fill FSM
+	// Cache controller.
 	always_ff @(posedge clk_sys) begin
 		if (rst_sys) begin
-			rmw_state <= RMW_IDLE;
-			fill_ready <= 0; flush_ready <= 0; flush_active <= 0;
-			flush_all <= 0; flush_done_out <= 0; eof_token_popped <= 0;
-			eof_frame_tick_clks_popped <= 16'd0;
-			flush_beat_int <= 0; fill_beat_int <= 0;
-			s1_dirty_valid <= 1'b0;
-			s1_tile_clean <= 1'b0;
-			s1_tilemap_addr <= '0;
-			rmw_tilemap_addr_q <= '0;
-			rmw_tilemap_mark_q <= 1'b0;
+			rmw_state            <= RMW_IDLE;
+			fill_ready           <=    0;
+			flush_ready          <=    0;
+			flush_active         <=    0;
+			flush_all            <=    0;
+			flush_done_out       <=    0;
+			eof_token_popped     <=    0;
+			eof_frame_age_popped <= 4'd0;
+			flush_beat_int       <=    0;
+			fill_beat_int        <=    0;
+			s1_dirty_valid       <= 1'b0;
+			s1_tile_clean        <= 1'b0;
+			s1_tilemap_addr      <=   '0;
+			rmw_tilemap_addr_q   <=   '0;
+			rmw_tilemap_mark_q   <= 1'b0;
 			for(int i=0; i<CACHE_COUNT; i++) begin
-				cache_valid[i] <= 0;
-				cache_dirty[i] <= 0;
+				cache_valid[i]  <= 0;
+				cache_dirty[i]  <= 0;
 				cache_bitmap[i] <= 0;
-				cache_wr_en[i] <= 0;
+				cache_wr_en[i]  <= 0;
 			end
 		end else begin
 
-			eof_token_popped <= 0;
-			eof_frame_tick_clks_popped <= s0_pixel_data;
-			flush_done_out <= 0;
+			eof_token_popped     <= 0;
+			eof_frame_age_popped <= s0_frame_age;
+		eof_tick_popped    <= s0_pixel_data;
+		eof_elapsed_popped <= s0_tile_id;
+			flush_done_out       <= 0;
 
-			for (int i=0; i<CACHE_COUNT; i++) cache_wr_en[i] <= 0; // Default-clear: one-shot pulse per write
-			s1_lru_en <= 0;   // Default-clear pipeline trigger
+			// Clear the cache write and LRU enables unless this cycle requests an update.
+			for (int i=0; i<CACHE_COUNT; i++) cache_wr_en[i] <= 0;
+			s1_lru_en          <=    0;
 			rmw_tilemap_mark_q <= 1'b0;
 
-			// Universal Arbiter Grant/Complete Handlers
-			// The arbiter's grant and done signals are 1-cycle pulses.
-
-			// Flush complete: clear dirty only if this flush was not contaminated.
+			// A normal flush releases an unchanged slot. A frame flush clears
+			// all slots after the last one has been processed.
 			if (flush_done_in) begin
-				flush_active <= 0;
+				flush_active       <= 0;
 				flush_contaminated <= 0;
 
-				if (!flush_all && !flush_contaminated && !cache_wr_en[flush_active_idx]) begin
+				if (normal_flush_releases_slot) begin
 					cache_dirty[flush_active_idx] <= 0;
 				end
 			end
 
-			// Flush grant: snapshot bitmap at grant, not request.
+			// When the cache sees flush_grant, the bitmap and first three words are ready.
+			// flush_advance steps the data pipeline on each accepted DDRAM beat.
 			if (flush_ready && flush_grant) begin
-				flush_ready <= 0;
-				flush_active <= 1;
-				flush_active_idx <= flush_evict_idx;
+				flush_ready         <= 0;
+				flush_active        <= 1;
+				flush_active_idx    <= flush_evict_idx;
 				flush_active_is_eof <= flush_all;
-				flush_bitmap_reg <= cache_bitmap[flush_evict_idx];
 
-				// cache_wr_en here means a queued write is committing on this edge.
-				// If it targets the granted slot, the flush pre-read may see stale data.
+				// A cache write on this edge may be newer than the prepared flush word.
 				flush_contaminated <= cache_wr_en[flush_evict_idx];
 
 			end else if (flush_active && cache_wr_en[flush_active_idx]) begin
-				// Any write committing while the burst is active means DDR may receive stale data.
+				// A write during the burst makes the DDRAM copy outdated.
 				flush_contaminated <= 1;
 			end
 
-			// Fill grant: clear fill_ready (already handled in-state, but
-			// add safety catch here for the same reason)
 			if (fill_ready && fill_grant) begin
 				fill_ready <= 0;
 			end
 
-			if (flush_advance) flush_beat_int <= flush_beat_int + 1'b1;
-			if (fill_data_valid) fill_beat_int <= fill_beat_int + 1'b1;
+			if (flush_advance)   flush_beat_int <= flush_beat_int + 1'b1;
+			if (fill_data_valid) fill_beat_int  <= fill_beat_int + 1'b1;
 
-		case (rmw_state)
+			case (rmw_state)
 				RMW_IDLE: begin
 					if (flush_req || flush_all) begin
-						flush_all <= 1;
+						flush_all     <= 1;
 						eof_flush_idx <= 0;
-						rmw_state <= RMW_FLUSH_ALL;
+						rmw_state     <= RMW_FLUSH_ALL;
 					end else if (s0_valid && s0_ready) begin
 						if (s0_eof) begin
-							// EOF token reached the front of the skid buffer.
-							eof_token_popped <= 1;
+							// Discard queued EOF tokens while reset propagates through the cache.
+							eof_token_popped <= !reset_active;
 						end else begin
-							s1_pixel_data <= s0_pixel_data;
-							s1_tile_id <= s0_tile_id;
-							s1_tilemap_addr <= linear_tile_addr(s0_tile_id);
-							s1_offset_word <= s0_offset_word;
-							s1_offset_byte <= s0_offset_byte;
+							s1_pixel_data      <= s0_pixel_data;
+							s1_tile_id         <= s0_tile_id;
+							s1_tilemap_addr    <= s0_tilemap_addr;
+							s1_offset_word     <= s0_offset_word;
+							s1_offset_lane     <= s0_offset_lane;
 							s1_offset_mask_reg <= s0_offset_mask;
 
-							// 1. Independent write dispatch for clean hits.
-							cache_wr_data_16_q <= s0_pixel_data;
+							// Capture the incoming pixel for a direct cache write.
+							cache_wr_pixel_q <= s0_pixel_data;
 							for (int i=0; i<CACHE_COUNT; i++) begin
 								cache_wr_full[i] <= 0;
 								cache_wr_word[i] <= s0_offset_word;
-								cache_wr_byte[i] <= s0_offset_byte;
+								cache_wr_lane[i] <= s0_offset_lane;
 							end
 
 							for (int i=0; i<CACHE_COUNT; i++) begin
 								if (cache_hit_hot[i]) begin
-									cache_dirty[i] <= 1'b1;
+									cache_dirty[i]  <= 1'b1;
+									cache_bitmap[i] <= cache_bitmap[i] | s0_offset_mask;
 									if (!slot_dirty_hit[i]) begin
-										cache_wr_en[i]   <= 1;
-										cache_bitmap[i] <= cache_bitmap[i] | s0_offset_mask;
+										cache_wr_en[i] <= 1;
 									end
 								end
 							end
 
-							// 2. FSM state transitions
 							if (cache_hit) begin
-								s1_lru_en <= 1;
+								s1_lru_en  <= 1;
 								s1_lru_idx <= hit_idx;
 
-								// Latch selected slot for any later RMW path.
+								// Keep the selected slot for a possible RMW operation.
 								s1_cache_idx <= hit_idx;
 
 								if (dirty_hit) begin
-									// Dirty hit: stall for RMW blending.
+									// Existing pixel: read and blend.
 									rmw_state <= RMW_READ;
 								end
 							end else begin
-								// Miss: sample the dirty bit.
-								s1_dirty_valid <= 0; // Wait 1 cycle for s1_draw_dirty_bit to be valid
-								rmw_state <= RMW_WAIT_DIRTY_BIT;
+								// Cache miss: read the tilemap.
+								s1_dirty_valid <= 0;
+								rmw_state      <= RMW_WAIT_DIRTY_BIT;
 							end
 						end
 					end
@@ -843,48 +696,47 @@ module vfb_tile_cache_manager #(
 
 				RMW_WAIT_DIRTY_BIT: begin
 					if (!s1_dirty_valid) begin
-						// Wait one cycle for buf_tilemap_dout, then predecode the
-						// clean-miss decision into a register before allocation.
+						// Wait for the synchronous tilemap result.
 						s1_dirty_valid <= 1;
-						s1_tile_clean <= !buf_tilemap_dout[buf_draw];
+						s1_tile_clean  <= !draw_tile_dirty;
 					end else begin
-						if (has_free) begin
+						if (has_free_q) begin
 							if (s1_tile_clean) begin
-								// Fast miss: tile is clean. Allocate and write directly.
-								cache_valid[free_idx] <= 1;
-								cache_tile_id[free_idx] <= s1_tile_id;
-								cache_dirty[free_idx] <= 1;
-								cache_bitmap[free_idx] <= s1_offset_mask_reg;
+								// Clean tile: allocate and write directly.
+								cache_valid[free_idx_q]   <= 1;
+								cache_tile_id[free_idx_q] <= s1_tile_id;
+								cache_dirty[free_idx_q]   <= 1;
+								cache_bitmap[free_idx_q]  <= s1_offset_mask_reg;
 
-								s1_lru_en <= 1;
-								s1_lru_idx <= free_idx;
+								s1_lru_en  <= 1;
+								s1_lru_idx <= free_idx_q;
 
-								// Direct write to cache RAM.
-								cache_wr_en[free_idx] <= 1;
-								cache_wr_full[free_idx] <= 0;
-								cache_wr_word[free_idx] <= s1_offset_word;
-								cache_wr_byte[free_idx] <= s1_offset_byte;
-								cache_wr_data_16_q <= s1_pixel_data;
+								cache_wr_en[free_idx_q]   <= 1;
+								cache_wr_full[free_idx_q] <= 0;
+								cache_wr_word[free_idx_q] <= s1_offset_word;
+								cache_wr_lane[free_idx_q] <= s1_offset_lane;
+								cache_wr_pixel_q          <= s1_pixel_data;
+								rmw_tilemap_addr_q        <= s1_tilemap_addr;
+								rmw_tilemap_mark_q        <= 1'b1;
 
 								rmw_state <= RMW_IDLE;
 							end else begin
-								// Dirty miss: fetch tile contents from DDR.
-								fill_ready <= 1;
+								// Dirty tile: fetch it from DDRAM.
+								fill_ready    <= 1;
 								fill_beat_int <= 0;
-								fill_addr <= draw_buf_base + ({13'd0, s1_tile_id} << 4);
-								s1_alloc_idx <= free_idx;
-								rmw_state <= RMW_WAIT_FILL;
+								fill_addr     <= vfb_tile_word_addr(draw_buf_base, s1_tile_id);
+								s1_alloc_idx  <= free_idx_q;
+								rmw_state     <= RMW_WAIT_FILL;
 							end
 						end else begin
-							// All slots are dirty; flush an LRU dirty slot before retrying.
+							// All slots are dirty; flush one before retrying.
 							if (has_lru_dirty && !flush_ready && !flush_active) begin
-								flush_ready <= 1;
-								flush_beat_int <= 0;
+								flush_ready     <= 1;
+								flush_beat_int  <= 0;
 								flush_evict_idx <= lru_dirty_idx;
-								flush_addr <= draw_buf_base + ({13'd0, cache_tile_id[lru_dirty_idx]} << 4);
-								flush_bitmap_reg <= cache_bitmap[lru_dirty_idx];
+								flush_addr      <= vfb_tile_word_addr(draw_buf_base,
+								                                      cache_tile_id[lru_dirty_idx]);
 							end
-							// Stay in RMW_WAIT_DIRTY_BIT. When cache_dirty updates, has_free will become 1.
 						end
 					end
 				end
@@ -892,37 +744,35 @@ module vfb_tile_cache_manager #(
 				RMW_FLUSH_ALL: begin
 					if (cache_valid[eof_flush_idx] && cache_dirty[eof_flush_idx]) begin
 						if (!flush_ready && !flush_active) begin
-							flush_ready <= 1;
-							flush_beat_int <= 0;
+							flush_ready     <= 1;
+							flush_beat_int  <= 0;
 							flush_evict_idx <= eof_flush_idx; // Select slot for flush pre-read.
-							flush_addr <= draw_buf_base + ({13'd0, cache_tile_id[eof_flush_idx]} << 4);
-							flush_bitmap_reg <= cache_bitmap[eof_flush_idx];
-						end else if (flush_active && flush_active_idx == eof_flush_idx) begin
-							// Grant already handled by universal handler.
-							// Wait for flush_done_in to advance.
+							flush_addr      <= vfb_tile_word_addr(draw_buf_base,
+							                                      cache_tile_id[eof_flush_idx]);
 						end
 					end
 
-					if ((cache_valid[eof_flush_idx] && cache_dirty[eof_flush_idx] && flush_active && flush_active_idx == eof_flush_idx && flush_done_in && flush_active_is_eof) ||
+					if ((cache_valid[eof_flush_idx] && cache_dirty[eof_flush_idx] &&
+					     flush_active && flush_active_idx == eof_flush_idx &&
+					     flush_done_in && flush_active_is_eof) ||
 					    !(cache_valid[eof_flush_idx] && cache_dirty[eof_flush_idx])) begin
 
-						if (eof_flush_idx == (CACHE_COUNT - 1)) begin
-							flush_all <= 0;
-							rmw_state <= RMW_WAIT_FLUSH_REQ_LOW;
+						if (eof_flush_idx == 2'(CACHE_COUNT - 1)) begin
+							flush_all      <= 0;
+							rmw_state      <= RMW_WAIT_FLUSH_REQ_LOW;
 							flush_done_out <= 1;
 							for (int i=0; i<CACHE_COUNT; i++) begin
-								cache_valid[i] <= 0;
-								cache_dirty[i] <= 0;
+								cache_valid[i]  <= 0;
+								cache_dirty[i]  <= 0;
 								cache_bitmap[i] <= 0;
 							end
 						end else begin
-							eof_flush_idx <= eof_flush_idx + 3'd1;
+							eof_flush_idx <= eof_flush_idx + 2'd1;
 						end
 					end
 				end
 
 				RMW_WAIT_FILL: begin
-					if (fill_grant) fill_ready <= 0;
 					if (fill_data_valid) begin
 						cache_wr_en[s1_alloc_idx]      <= 1;
 						cache_wr_full[s1_alloc_idx]    <= 1;
@@ -930,17 +780,17 @@ module vfb_tile_cache_manager #(
 						cache_wr_data_64[s1_alloc_idx] <= fill_data;
 					end
 					if (fill_data_valid && fill_beat_int == 4'd15) begin
-						cache_valid[s1_alloc_idx] <= 1;
+						cache_valid[s1_alloc_idx]   <= 1;
 						cache_tile_id[s1_alloc_idx] <= s1_tile_id;
-						// Complete dirty-miss fill.
+						// The filled tile now contains every pixel.
 						cache_bitmap[s1_alloc_idx] <= 64'hFFFFFFFFFFFFFFFF;
-						cache_dirty[s1_alloc_idx] <= 0;
+						cache_dirty[s1_alloc_idx]  <=                    0;
 
-						s1_lru_en <= 1;
-						s1_lru_idx <= s1_alloc_idx;
+						s1_lru_en    <= 1;
+						s1_lru_idx   <= s1_alloc_idx;
 						s1_cache_idx <= s1_alloc_idx;
 
-						rmw_state <= RMW_WAIT_FILL_FINISH;
+						rmw_state    <= RMW_WAIT_FILL_FINISH;
 					end
 				end
 
@@ -948,34 +798,43 @@ module vfb_tile_cache_manager #(
 					rmw_state <= RMW_READ;
 				end
 
-				RMW_READ: begin
-					// Registered cache-row data is available in cache_ram_out.
+				RMW_READ:  begin
+					// Wait one clock while cache_ram_out registers the requested 64-bit word.
 					rmw_state <= RMW_READ2;
 				end
 				RMW_READ2: begin
-					// Select the requested slot and pixel into s2_cached_pixel.
-					rmw_tilemap_addr_q <= s1_tilemap_addr;
-					rmw_tilemap_mark_q <= 1'b1;
-					rmw_state <= RMW_MODIFY;
+					// Select the requested slot and pixel.
+					rmw_state <= RMW_ORDER;
+				end
+
+				RMW_ORDER: begin
+					blend_r_q <= r_sum;
+					blend_g_q <= g_sum;
+					blend_b_q <= b_sum;
+					rmw_state <= RMW_BLEND;
+				end
+				RMW_BLEND: begin
+					// A refilled tile may contain untouched pixels. Preserve a
+					// first hit exactly, including white and its draw phase.
+					write_pixel_q <= (s2_cached_pixel[8:0] == 0) ? s1_pixel_data : blended_pixel;
+					rmw_state        <= RMW_MODIFY;
 				end
 
 				RMW_MODIFY: begin
-					// Queue write via registered write port (commits next cycle)
-					cache_wr_en[s1_cache_idx] <= 1;
+					cache_wr_en[s1_cache_idx]   <= 1;
 					cache_wr_full[s1_cache_idx] <= 0;
 					cache_wr_word[s1_cache_idx] <= s1_offset_word;
-					cache_wr_byte[s1_cache_idx] <= s1_offset_byte;
-					cache_wr_data_16_q <= blended_pixel;
+					cache_wr_lane[s1_cache_idx] <= s1_offset_lane;
+					cache_wr_pixel_q <= write_pixel_q;
 
-					cache_bitmap[s1_cache_idx] <=
-						cache_bitmap[s1_cache_idx] | s1_offset_mask_reg;
-					cache_dirty[s1_cache_idx] <= 1'b1;
-					rmw_state <= RMW_IDLE;
+					cache_bitmap[s1_cache_idx] <= cache_bitmap[s1_cache_idx] | s1_offset_mask_reg;
+					cache_dirty[s1_cache_idx]  <= 1'b1;
+					rmw_state                  <= RMW_IDLE;
 				end
 
 				RMW_WAIT_FLUSH_REQ_LOW: begin
 					if (!flush_req) begin
-						rmw_state <= RMW_IDLE;
+						rmw_state      <= RMW_IDLE;
 						flush_done_out <= 0;
 					end else begin
 						flush_done_out <= 1;
@@ -985,3 +844,4 @@ module vfb_tile_cache_manager #(
 		end
 	end
 endmodule
+`default_nettype wire

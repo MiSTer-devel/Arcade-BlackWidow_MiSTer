@@ -1,36 +1,39 @@
 // ============================================================================
 // Final CRT presentation stage.
-// written 2026 by Videodr0me
+// Copyright (C) 2026 Videodr0me
+// SPDX-License-Identifier: GPL-3.0-or-later
 //
-// This stage runs after the primary/bloom/halo/phosphor composite. It is a
-// late presentation transform only; it intentionally does not feed back into
-// bloom, halo, RLE compression, or cache behavior.
+// This stage runs after primary, bloom, halo, and phosphor processing.
+// Its settings affect only the final video output.
 //
 // Pipeline:
-//   C1: optional Amplifone-to-Rec.709 color-space lift, R/G += floor(B/7)
+//   C1: add floor(B/7) to R and G to approximate Amplifone blue in Rec.709 (optional)
 //   C2: channel mapping, B/W, or Toe color transform
-//   C3: alternating-column slot mask with bright-pixel gap closure
+//   C3: orientation-aware slot mask with bright-pixel gap closure
 //   C4: final VGA-facing packet register
 //
 // RGB and sync/blank always travel as one packet.
 // ============================================================================
 
+`default_nettype none
+
 module vfb_final_present (
-	input  logic        clk_sys,
-	input  logic        reset,
-	input  logic        ce_pix,
+	input  wire         clk_sys,
+	input  wire         reset,
+	input  wire         ce_pix,
 
-	input  logic        color_space_amp709,
-	input  logic [2:0]  color_channels,
-	input  logic        slot_mask_enable,
+	input  wire         color_space_amp709,
+	input  wire  [2:0]  presentation_color,
+	input  wire  [1:0]  slot_mask_mode,
+	input  wire         slot_mask_rows,
 
-	input  logic [7:0]  VGA_R_IN,
-	input  logic [7:0]  VGA_G_IN,
-	input  logic [7:0]  VGA_B_IN,
-	input  logic        VGA_HS_IN,
-	input  logic        VGA_VS_IN,
-	input  logic        VGA_HBLANK_IN,
-	input  logic        VGA_VBLANK_IN,
+	input  wire  [7:0]  VGA_R_IN,
+	input  wire  [7:0]  VGA_G_IN,
+	input  wire  [7:0]  VGA_B_IN,
+	input  wire         VGA_HS_IN,
+	input  wire         VGA_VS_IN,
+	input  wire         VGA_HBLANK_IN,
+	input  wire         VGA_VBLANK_IN,
 
 	output logic [7:0]  VGA_R_OUT,
 	output logic [7:0]  VGA_G_OUT,
@@ -40,6 +43,10 @@ module vfb_final_present (
 	output logic        VGA_HBLANK_OUT,
 	output logic        VGA_VBLANK_OUT
 );
+	import vfb_control_pkg::CHANNEL_RGB, vfb_control_pkg::CHANNEL_RBG,
+	       vfb_control_pkg::CHANNEL_GRB, vfb_control_pkg::CHANNEL_GBR,
+	       vfb_control_pkg::CHANNEL_BRG, vfb_control_pkg::CHANNEL_BGR,
+	       vfb_control_pkg::CHANNEL_BW;
 
 	function automatic [5:0] div7_u8(input logic [7:0] value);
 		logic [16:0] product_293;
@@ -79,18 +86,6 @@ module vfb_final_present (
 		end
 	endfunction
 
-	function automatic [7:0] max3_u8(
-		input logic [7:0] a,
-		input logic [7:0] b,
-		input logic [7:0] c
-	);
-		logic [7:0] ab;
-		begin
-			ab = (a > b) ? a : b;
-			max3_u8 = (ab > c) ? ab : c;
-		end
-	endfunction
-
 	logic [7:0] cs_r;
 	logic [7:0] cs_g;
 	logic [7:0] cs_b;
@@ -107,16 +102,6 @@ module vfb_final_present (
 	logic ch_vs;
 	logic ch_hblank;
 	logic ch_vblank;
-
-	logic [7:0] selected_r;
-	logic [7:0] selected_g;
-	logic [7:0] selected_b;
-	logic selected_hs;
-	logic selected_vs;
-	logic selected_hblank;
-	logic selected_vblank;
-
-	logic slot_x_parity;
 
 	always_ff @(posedge clk_sys) begin
 		if (reset) begin
@@ -182,14 +167,14 @@ module vfb_final_present (
 			grey_sum = {2'd0, cs_r} + {1'd0, cs_g, 1'b0} + {2'd0, cs_b};
 			grey = grey_sum[9:2];
 
-			case (color_channels)
-				3'd0: begin ch_r <= cs_r;        ch_g <= cs_g;        ch_b <= cs_b;        end // RGB
-				3'd1: begin ch_r <= cs_r;        ch_g <= cs_b;        ch_b <= cs_g;        end // RBG
-				3'd2: begin ch_r <= cs_g;        ch_g <= cs_r;        ch_b <= cs_b;        end // GRB
-				3'd3: begin ch_r <= cs_g;        ch_g <= cs_b;        ch_b <= cs_r;        end // GBR
-				3'd4: begin ch_r <= cs_b;        ch_g <= cs_r;        ch_b <= cs_g;        end // BRG
-				3'd5: begin ch_r <= cs_b;        ch_g <= cs_g;        ch_b <= cs_r;        end // BGR
-				3'd6: begin ch_r <= grey;        ch_g <= grey;        ch_b <= grey;        end // B/W
+			case (presentation_color)
+				CHANNEL_RGB: begin ch_r <= cs_r;        ch_g <= cs_g;        ch_b <= cs_b;        end
+				CHANNEL_RBG: begin ch_r <= cs_r;        ch_g <= cs_b;        ch_b <= cs_g;        end
+				CHANNEL_GRB: begin ch_r <= cs_g;        ch_g <= cs_r;        ch_b <= cs_b;        end
+				CHANNEL_GBR: begin ch_r <= cs_g;        ch_g <= cs_b;        ch_b <= cs_r;        end
+				CHANNEL_BRG: begin ch_r <= cs_b;        ch_g <= cs_r;        ch_b <= cs_g;        end
+				CHANNEL_BGR: begin ch_r <= cs_b;        ch_g <= cs_g;        ch_b <= cs_r;        end
+				CHANNEL_BW:  begin ch_r <= grey;        ch_g <= grey;        ch_b <= grey;        end
 				default: begin // Toe
 					case (cs_dominant_mask)
 					3'b100: begin // Red -> pink
@@ -213,66 +198,138 @@ module vfb_final_present (
 		end
 	end
 
+	import vfb_control_pkg::SLOT_MASK_OFF;
+	import vfb_control_pkg::SLOT_MASK_MILD;
+	import vfb_control_pkg::SLOT_MASK_MEDIUM;
+	import vfb_control_pkg::SLOT_MASK_MAX;
+	logic [1:0] slot_mask_mode_q = SLOT_MASK_OFF;
+	logic slot_mask_rows_q = 1'b0;
+	always_ff @(posedge clk_sys) begin
+		slot_mask_mode_q <= slot_mask_mode;
+		slot_mask_rows_q <= slot_mask_rows;
+	end
+
+	function automatic [7:0] scale_half(input logic [7:0] channel);
+		logic [8:0] rounded;
+		begin
+			rounded    = {1'b0, channel} + 9'd1;
+			scale_half = rounded[8:1];
+		end
+	endfunction
+
+	// Dim alternate columns or rows. Mild closes the gaps when any channel
+	// reaches 200 to mimic bright strokes blooming across the mask.
+	// Delay the Medium selection to C4 to align it with the 67% lookup.
+	logic [7:0] medium_rgb [0:2];
+	(* preserve, dont_retime *) logic selected_medium;
+	genvar c;
+	generate for (c = 0; c < 3; c = c + 1) begin : medium_channel
+		(* romstyle = "M10K" *) logic [7:0] mask_rom [0:255];
+		wire [7:0] channel_in = c == 0 ? ch_r : c == 1 ? ch_g : ch_b;
+		initial begin
+			for (int i = 0; i < 256; i = i + 1)
+				mask_rom[i] = 8'((i * 67 + 50) / 100);
+		end
+		always_ff @(posedge clk_sys) if (ce_pix) medium_rgb[c] <= mask_rom[channel_in];
+	end endgenerate
+
+	logic [7:0] selected_r;
+	logic [7:0] selected_g;
+	logic [7:0] selected_b;
+	logic       selected_hs;
+	logic       selected_vs;
+	logic       selected_hblank;
+	logic       selected_vblank;
+
+	logic slot_column_parity;
+	logic slot_row_parity;
+	logic slot_line_active;
+
 	always_ff @(posedge clk_sys) begin
 		if (reset) begin
-			selected_r <= 8'd0;
-			selected_g <= 8'd0;
-			selected_b <= 8'd0;
-			selected_hs <= 1'b1;
-			selected_vs <= 1'b1;
-			selected_hblank <= 1'b1;
-			selected_vblank <= 1'b1;
-			slot_x_parity <= 1'b0;
+			selected_r         <= 8'd0;
+			selected_g         <= 8'd0;
+			selected_b         <= 8'd0;
+			selected_hs        <= 1'b1;
+			selected_vs        <= 1'b1;
+			selected_hblank    <= 1'b1;
+			selected_vblank    <= 1'b1;
+			selected_medium    <= 1'b0;
+			slot_column_parity <= 1'b0;
+			slot_row_parity    <= 1'b0;
+			slot_line_active   <= 1'b0;
 		end else if (ce_pix) begin
-			logic gap_column;
+			logic gap_position;
 			logic close_gap;
 
-			selected_hs <= ch_hs;
-			selected_vs <= ch_vs;
+			selected_hs     <= ch_hs;
+			selected_vs     <= ch_vs;
 			selected_hblank <= ch_hblank;
 			selected_vblank <= ch_vblank;
 
-			gap_column = slot_mask_enable && slot_x_parity;
-			close_gap = (max3_u8(ch_r, ch_g, ch_b) >= 8'd200);
+			gap_position = (slot_mask_mode_q != SLOT_MASK_OFF) &&
+			               (slot_mask_rows_q ? slot_row_parity : slot_column_parity);
+			close_gap    = (slot_mask_mode_q == SLOT_MASK_MILD) &&
+			               ((ch_r >= 8'd200) || (ch_g >= 8'd200) || (ch_b >= 8'd200));
+			selected_medium <= !ch_hblank && !ch_vblank && gap_position &&
+			                   slot_mask_mode_q == SLOT_MASK_MEDIUM;
 
 			if (ch_hblank || ch_vblank) begin
-				selected_r <= 8'd0;
-				selected_g <= 8'd0;
-				selected_b <= 8'd0;
-				slot_x_parity <= 1'b0;
+				selected_r         <= 8'd0;
+				selected_g         <= 8'd0;
+				selected_b         <= 8'd0;
+				slot_column_parity <= 1'b0;
+				if (ch_vblank) begin
+					slot_row_parity  <= 1'b0;
+					slot_line_active <= 1'b0;
+				end else begin
+					if (slot_line_active) slot_row_parity <= ~slot_row_parity;
+					slot_line_active <= 1'b0;
+				end
 			end else begin
-				if (gap_column && !close_gap) begin
-					selected_r <= scale_14_16(ch_r);
-					selected_g <= scale_14_16(ch_g);
-					selected_b <= scale_14_16(ch_b);
+				if (gap_position && !close_gap) begin
+					case (slot_mask_mode_q)
+						SLOT_MASK_MAX: begin
+							selected_r <= scale_half(ch_r);
+							selected_g <= scale_half(ch_g);
+							selected_b <= scale_half(ch_b);
+						end
+						default:       begin
+							selected_r <= scale_14_16(ch_r);
+							selected_g <= scale_14_16(ch_g);
+							selected_b <= scale_14_16(ch_b);
+						end
+					endcase
 				end else begin
 					selected_r <= ch_r;
 					selected_g <= ch_g;
 					selected_b <= ch_b;
 				end
-				slot_x_parity <= ~slot_x_parity;
+				slot_column_parity <= ~slot_column_parity;
+				slot_line_active   <= 1'b1;
 			end
 		end
 	end
 
 	always_ff @(posedge clk_sys) begin
 		if (reset) begin
-			VGA_R_OUT <= 8'd0;
-			VGA_G_OUT <= 8'd0;
-			VGA_B_OUT <= 8'd0;
-			VGA_HS_OUT <= 1'b1;
-			VGA_VS_OUT <= 1'b1;
+			VGA_R_OUT      <= 8'd0;
+			VGA_G_OUT      <= 8'd0;
+			VGA_B_OUT      <= 8'd0;
+			VGA_HS_OUT     <= 1'b1;
+			VGA_VS_OUT     <= 1'b1;
 			VGA_HBLANK_OUT <= 1'b1;
 			VGA_VBLANK_OUT <= 1'b1;
 		end else if (ce_pix) begin
-			VGA_R_OUT <= selected_r;
-			VGA_G_OUT <= selected_g;
-			VGA_B_OUT <= selected_b;
-			VGA_HS_OUT <= selected_hs;
-			VGA_VS_OUT <= selected_vs;
+			VGA_R_OUT      <= selected_medium ? medium_rgb[0] : selected_r;
+			VGA_G_OUT      <= selected_medium ? medium_rgb[1] : selected_g;
+			VGA_B_OUT      <= selected_medium ? medium_rgb[2] : selected_b;
+			VGA_HS_OUT     <= selected_hs;
+			VGA_VS_OUT     <= selected_vs;
 			VGA_HBLANK_OUT <= selected_hblank;
 			VGA_VBLANK_OUT <= selected_vblank;
 		end
 	end
 
 endmodule
+`default_nettype wire

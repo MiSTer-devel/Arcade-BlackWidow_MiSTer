@@ -1,5 +1,81 @@
 # Changelog
+
 All notable changes to this project will be documented in this file.
+
+## Release [20261231]
+
+- **Two additional versions of Gravitar.** Gravitar (Ver 1) and Gravitar
+  (Ver 2) join Lunar Battle (Prototype) under **Alternatives > Gravitar**.
+- **Higher CRT resolutions.** Increased horizontal resolution from 640 to
+  720 pixels. Choose from 720 x 240p, 720 x 480i, 720 x 480p and
+  720 x 480p at 120 Hz. New horizontal and vertical CRT position controls
+  let you center the picture on your monitor.
+- **CRT rescue shortcuts.** Lost sync or facing a black screen? Close the
+  OSD and hold `F3` for three seconds for 480i or keep holding for six
+  seconds for 240p. For a 31 kHz monitor, hold `F5` for three seconds
+  for 480p60. Combo shortcuts are also available via gamepad/controls.
+- **New Video Geometry menu.** Choose from eight screen orientations,
+  including TATE, 180-degree rotation and mirrored layouts. Three zoom
+  levels let you adapt the picture to your display. **Overscan** reduces
+  the picture to about 94% of **Normal**, while **Wide** reveals even
+  more of the playfield.
+- **New Geometry setting.** Play Black Widow and Gravitar with the
+  proportions encoded by Atari's programmers. Switch from **Atari
+  Calibration** to **Geometric** to keep circles round and objects the
+  same size as they rotate. We verified these proportions against the
+  original game ROMs and Atari's source code. Geometric works at every
+  zoom level. Lunar Battle automatically uses its own geometric calibration.
+- **New Service Menu.** Override the render resolution and refresh rate
+  independently of your `MiSTer.ini` video mode. Choose **Keep Resolution**
+  within ten seconds or the core restores both previous settings. Advanced
+  controls include Effects Bypass, Buffer Mode and Bloom Exponent.
+- **Enhanced HD vector CRT effects.** Smoother halos with four-tap
+  interpolation and a choice of 8x8 or 16x16 halo grids. At 240p,
+  half-height grids of 8x4 and 16x8 compensate for the pixel aspect ratio.
+  Independent bloom and halo brightness curves and adjustable halo
+  compression give you more control over the CRT look.
+- **New Inter-Frame Decay and Slot Mask options.** Inter-Frame Decay
+  simulates the fading glow that moving objects leave behind on a CRT.
+  Two additional Slot Mask settings let you fine-tune the mask strength.
+- **Retuned video profiles and new shortcuts.** All five presets have been
+  tuned individually for 240p, 480i/p, 720p and 1080p. With the OSD closed,
+  use `-` and `=` to cycle through profiles during gameplay. Press `F6`
+  or `F7` to copy the current settings into Custom 1 or Custom 2 as a
+  starting point for your own creations.
+- **New PCB Audio Filter.** Experience the sound of the original arcade
+  boards with separately modeled filters for Black Widow and Gravitar,
+  including the relative output levels of both POKEYs. Lunar Battle uses
+  Gravitar's filter. The filter is on by default. Switch it off in
+  **System** to restore the previous digital mix.
+- **Improved hardware accuracy.** Updated the 6502 CPU and both POKEYs
+  with more accurate branch timing, timer behavior, noise generation and
+  volume levels. Improved vector generator timing, normalization and
+  memory arbitration. Corrected RAM bank selection and address decoding
+  and restored the watchdog reset when leaving hardware diagnostics.
+- **Corrected DIP switches and operator controls.** Added a separately
+  assignable right coin input. Corrected Gravitar's Easy and Hard settings
+  to match the original game program, clarified Black Widow's bonus coin
+  settings and corrected Lunar Battle's coin inputs and diagnostic controls.
+- **Improved NVRAM saving for high scores and bookkeeping.** All three
+  games now use the full 64-byte EAROM to retain the top three scores and
+  initials along with operator bookkeeping data, just like the arcade
+  machines. The **System** menu groups **Save Now**, **Autosave on Menu**
+  and **Clear** under **NVRAM & High Scores**. Autosave is on by default
+  and saves pending changes when you open the OSD.
+- **Housekeeping.** Updated sys and documentation.
+
+### Important Update Notes
+
+- **Install the updated MRAs.** They are required for the new save format
+  and corrected controls.
+- **Previously saved high scores will unfortunately be lost.** If you
+  want to keep a copy for the previous release, back up your old `.nvm`
+  files before first launch. For each game with an old save, open
+  **System > Clear > Confirm Erase** once before playing. This erases the
+  game's scores and bookkeeping, restarts the game and saves a fresh file
+  even with Autosave off. Wait for **Saving...** to disappear.
+- **Core settings have been reset.** Reapply your preferred options and
+  select **Save Settings** to keep them.
 
 ## Release [20260717]
 

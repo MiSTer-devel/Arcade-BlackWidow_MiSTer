@@ -16,8 +16,6 @@
 -- along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 
---The program ROM.
-
 library IEEE;
 use IEEE.STD_LOGIC_1164.ALL;
 use IEEE.STD_LOGIC_ARITH.ALL;
@@ -44,7 +42,6 @@ architecture Behavioral of pgmrom is
 	signal datad: 		std_logic_vector(7 downto 0);
 	signal datae: 		std_logic_vector(7 downto 0);
 	signal dataf: 		std_logic_vector(7 downto 0);
---	signal datag: 		std_logic_vector(7 downto 0);
 
    signal rom_a_cs: std_logic;
    signal rom_b_cs: std_logic;
@@ -54,12 +51,8 @@ architecture Behavioral of pgmrom is
    signal rom_f_cs: std_logic;
 begin
 
---136017-101.d1	4096	0			0000 000000000000
---136017-102.ef1	4096	4096		0001 000000000000
---136017-103.h1	4096	8192		0010 000000000000
---136017-104.j1	4096	12288		0011 000000000000
---136017-105.kl1	4096	16384		0100 000000000000
---136017-106.m1	4096	20480		0101 000000000000
+-- Six 4 KiB ROMs map to $9000-$EFFF. The last also supplies
+-- $F000-$FFFF, including the CPU vectors.
 
 rom_a_cs <= '1' when dn_addr(15 downto 12) = "0000"     else '0';
 rom_b_cs <= '1' when dn_addr(15 downto 12) = "0001"     else '0';
@@ -142,44 +135,13 @@ port map
 );	  
 
 
---	roma: entity work.rom_pgma port map (
---		clock 	=> clk,
---		address 	=> addr(11 downto 0),
---		q 			=> dataa
---	);
---	romb: entity work.rom_pgmb port map (
---		clock 	=> clk,
---		address 	=> addr(11 downto 0),
---		q 			=> datab
---	);
---	romc: entity work.rom_pgmc port map (
---		clock 	=> clk,
---		address 	=> addr(11 downto 0),
---		q 			=> datac
---	);
---	romd: entity work.rom_pgmd port map (
---		clock 	=> clk,
---		address 	=> addr(11 downto 0),
---		q 			=> datad
---	);
---	rome: entity work.rom_pgme port map (
---		clock 	=> clk,
---		address 	=> addr(11 downto 0),
---		q 			=> datae
---	);
---	romf: entity work.rom_pgmf port map (
---		clock 	=> clk,
---		address 	=> addr(11 downto 0),
---		q 			=> dataf
---	);
-
 	data <=	dataa when addr(14 downto 12)="001" else 
 				datab when addr(14 downto 12)="010" else 
 				datac when addr(14 downto 12)="011" else 
 				datad when addr(14 downto 12)="100" else 
 				datae when addr(14 downto 12)="101" else 
 				dataf when addr(14 downto 12)="110" else 
-				dataf when addr(14 downto 12)="111" --last rom is mirrored once
+				dataf when addr(14 downto 12)="111"
 				else "00000000";
 end Behavioral;
 

@@ -1,0 +1,97 @@
+Black Widow and Gravitar
+CPU, controls and audio
+========================
+
+Atari SP-234, second printing, sheets 5B, 6A, 6B and 7A.
+Gravitar SP-206, first printing, sheet 5A.
+Black Widow conversion instructions TM-232, second printing.
+
+CPU address decoding
+--------------------
+
+In bwidow.vhd the 6502 runs at 1.512 MHz. R2 on SP-234 sheet 6A decodes
+the high address lines. Within each 2 KiB input window, every address
+reads the same byte. MAME 0.288 (bwidow.cpp) maps these four reads to
+individual addresses.
+
+    CPU read         Source
+    $7000-$77FF      ER2055 data
+    $7800-$7FFF      M9, coins, self-test, /SA, AVG HALT and 3 kHz
+    $8000-$87FF      L9, player controls and vector test switches
+    $8800-$8FFF      N9, start buttons and game-specific inputs
+
+A write in the last window goes to P3. A8..A6 select the function.
+For example, $8840 and $8A40 both start the AVG. Bits A5..A0 still
+select the byte address on an EAROM data write.
+
+    Base    Function
+    $8800   Latch outputs at R9
+    $8840   Start the vector generator
+    $8880   Reset the vector generator
+    $88C0   Acknowledge the interrupt
+    $8900   Set EAROM control lines
+    $8940   Latch EAROM address and data
+    $8980   Clear the watchdog
+
+On sheets 7A and 6B, R9 bit 2 drives one input of the XOR gate at B6.
+The other input is A10. Setting bit 2 swaps the two 1 KiB halves of
+program RAM. Unlike MAME's bwidow_misc_w, bwidow.vhd applies this bit
+to the RAM address. atari_earom_request.sv follows the same mapping
+when tracking the game's save requests.
+
+Interrupt and watchdog
+----------------------
+
+On sheet 6A, J4 counts 3 kHz pulses until L3 detects count 12. The
+interrupt stays asserted and counting stops until /INTACK clears J4.
+MAME schedules a periodic interrupt. The core waits for the acknowledge
+before counting again. The underlying divider keeps running, so the
+time to the next tick depends on when the CPU acknowledges.
+
+On sheets 5B and 6A, /WDCLR clears H4. If the CPU stops servicing the
+watchdog, H4 clocks K3 and resets the CPU. Black Widow relies on this
+when leaving its hardware tests. MAME ignores writes to $8980.
+
+EAROM
+-----
+
+On sheet 6B, K2 controls the 64-byte ER2055 at M2. A write to
+$8940-$897F latches the low six address bits at P2 and the data byte at J2.
+In atari_er2055.sv, erase sets a byte to $FF and programming clears
+the bits selected by zeroes in the data. Reading latches the selected
+byte on the falling edge of CK. Machine reset retains the memory cells.
+
+The game saves three scores with initials and its bookkeeping data.
+MiSTer keeps a complete copy for upload while the program writes
+individual bytes. The extra storage protects a save on the host side.
+
+POKEY switches and sound
+------------------------
+
+SP-234 sheet 7A and SP-206 sheet 5A show the same switch wiring. Each
+closed switch grounds a POKEY input. The ALLPOT read in pokey.vhd
+inverts the pin levels. Switches 1..8 appear in bits 7..0.
+
+    POKEY   Switches   ALLPOT   Black Widow        Gravitar
+    C/D3    D4         $6008    Coin settings      Game settings
+    B3      B4         $6808    Game settings      Coin settings
+
+The two chips run at the CPU clock rate. In pokey.vhd each channel samples
+the polynomial sequence at its own phase. Timer borrows and STIMER
+writes pass through three stages. MAME's pokey.cpp also delays borrows
+but reloads the counters directly on STIMER. The board drawings show
+the external connections. They cannot establish internal chip timing.
+
+On Gravitar, C/D3 drives B5. C34 (0.22 uF) across R51 (1 kOhm) gives
+this stage a low-pass pole near 723 Hz. Its output feeds C33 and R49.
+
+B3 feeds R47, C30, D5 and R46. C28 (1 nF) across R44 (1 MOhm) in the
+D5 feedback path gives B3 a low-pass pole near 159 Hz. MAME 0.288
+(bwidow_a.cpp) uses 1 pF for C28 in both games, placing that pole near
+159 kHz.
+
+SP-234 sheet 7A still shows C28. For Black Widow, bwidow_audio.sv
+follows TM-232 (steps 3 and 4, Figure 2). The kit removes C28 and C34,
+changes C27 to 100 pF and fits a 22 kOhm resistor at R46. The TM-234
+parts list agrees (pp. 3-24 and 3-28). Lunar Battle uses the Gravitar
+network pending confirmation of the prototype component values.

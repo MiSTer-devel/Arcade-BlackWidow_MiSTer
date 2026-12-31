@@ -1,7 +1,22 @@
 -- Black Widow AVG wrapper.
+-- PROM interface and revised vector memory arbitration by Videodr0me, 2026.
+-- (C) 2012 Jeroen Domburg (jeroen AT spritesmods.com)
 --
--- Uses the PROM-driven AVG core and 14-bit drawer. The active video path
--- consumes the drawer coordinates and dot tag directly.
+-- This program is free software: you can redistribute it and/or modify
+-- it under the terms of the GNU General Public License as published by
+-- the Free Software Foundation, either version 3 of the License, or
+-- (at your option) any later version.
+--
+-- This program is distributed in the hope that it will be useful,
+-- but WITHOUT ANY WARRANTY; without even the implied warranty of
+-- MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+-- GNU General Public License for more details.
+--
+-- You should have received a copy of the GNU General Public License
+-- along with this program.  If not, see <http://www.gnu.org/licenses/>.
+--
+-- The CPU and AVG share vector RAM and ROM. The AVG accepts a reply only
+-- when the CPU port is idle and the reply matches its request.
 
 library IEEE;
 use IEEE.STD_LOGIC_1164.ALL;
@@ -19,13 +34,14 @@ entity avg is
            vgrst : in STD_LOGIC;
            vggo : in STD_LOGIC;
            halted : out STD_LOGIC;
-           xout14 : out STD_LOGIC_VECTOR (13 downto 0);
-           yout14 : out STD_LOGIC_VECTOR (13 downto 0);
+           xout : out STD_LOGIC_VECTOR (15 downto 0);
+           yout : out STD_LOGIC_VECTOR (15 downto 0);
            zout : out STD_LOGIC_VECTOR (7 downto 0);
            rgbout : out STD_LOGIC_VECTOR (2 downto 0);
            is_dot_out : out STD_LOGIC;
            dbg : out STD_LOGIC_VECTOR(15 downto 0);
            clken: in STD_LOGIC;
+           master_ce: in STD_LOGIC;
            clk : in STD_LOGIC;
            dn_addr : in STD_LOGIC_VECTOR(15 downto 0);
            dn_data : in STD_LOGIC_VECTOR(7 downto 0);
@@ -52,8 +68,8 @@ architecture Behavioral of avg is
     signal avg_data : STD_LOGIC_VECTOR(7 downto 0);
     signal avg_data_valid : STD_LOGIC;
 
-    signal avg_x14 : STD_LOGIC_VECTOR(13 downto 0);
-    signal avg_y14 : STD_LOGIC_VECTOR(13 downto 0);
+    signal avg_x : STD_LOGIC_VECTOR(15 downto 0);
+    signal avg_y : STD_LOGIC_VECTOR(15 downto 0);
     signal avg_is_dot : STD_LOGIC;
     signal avg_prom_wr : STD_LOGIC;
 begin
@@ -79,9 +95,8 @@ begin
     -- The MRA packs the 256-byte AVG PROM after program and vector ROMs.
     avg_prom_wr <= dn_wr when dn_addr(15 downto 8)=x"A0" else '0';
 
-    -- Black Widow vector memory is CPU-visible as low byte, then high byte.
-    -- The PROM-driven core requests bytes in hardware latch order, so swap A0
-    -- only on AVG fetches. CPU reads/writes keep the original memory layout.
+    -- The CPU stores the low byte first. Invert A0 on AVG reads to fetch
+    -- the opcode byte first.
     avg_fetch_addr <= avg_addr(13 downto 1) & (not avg_addr(0));
 
     -- RAM and ROM responses share the same two-cycle tag pipeline. The extra
@@ -94,6 +109,7 @@ begin
     prom_avg: entity work.avg_prom_core port map (
         clk => clk,
         clken => clken,
+        master_ce => master_ce,
         cpu_data_in => open,
         cpu_data_out => cpu_data_out,
         cpu_addr => cpu_addr,
@@ -102,8 +118,8 @@ begin
         vgrst => vgrst,
         vggo => vggo,
         halted => halted,
-        xout => avg_x14,
-        yout => avg_y14,
+        xout => avg_x,
+        yout => avg_y,
         zout => zout,
         rgbout => rgbout,
         is_dot => avg_is_dot,
@@ -153,8 +169,8 @@ begin
         end if;
     end process;
 
-    xout14 <= avg_x14;
-    yout14 <= avg_y14;
+    xout <= avg_x;
+    yout <= avg_y;
     is_dot_out <= avg_is_dot;
 
     dbg(15) <= clk;

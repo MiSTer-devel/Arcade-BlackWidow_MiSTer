@@ -1,0 +1,110 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="510" viewBox="0 0 1200 510" role="img" aria-labelledby="title description">
+  <title id="title">Black Widow cabinet controls and MiSTer gamepad defaults</title>
+  <desc id="description">Move with the left eight-way joystick. Aim and fire with the right joystick. On MiSTer, use the D-pad and the four face buttons, or map a second controller for firing.</desc>
+  <defs>
+    <linearGradient id="frame" x2="0" y2="1">
+      <stop stop-color="#29343c"/><stop offset="1" stop-color="#141d23"/>
+    </linearGradient>
+    <clipPath id="face"><rect width="1100" height="318" rx="8"/></clipPath>
+    <radialGradient id="led" cx=".35" cy=".35"><stop stop-color="#ffb5a2"/><stop offset=".54" stop-color="#fa4638"/><stop offset="1" stop-color="#941e26"/></radialGradient>
+    <g id="start">
+      <circle r="24" fill="#141820" stroke="#11151d" stroke-width="2"/>
+      <circle r="20" fill="#171c26" stroke="#48505d" stroke-width="2"/>
+      <circle r="13" fill="#05090e" stroke="#454a50"/>
+      <circle cy="-1" r="10" fill="url(#led)" stroke="#480b0e"/>
+    </g>
+    <radialGradient id="grip" cx=".32" cy=".2" r=".86">
+      <stop stop-color="#898e92"/><stop offset=".2" stop-color="#343943"/><stop offset=".65" stop-color="#161921"/><stop offset="1" stop-color="#06080d"/>
+    </radialGradient>
+    <g id="arm"><path d="M0-22L0-240" stroke-width="1.6"/><path d="M0-43Q12-36 25-35M0-80Q24-67 47-65M0-120Q37-102 71-97M0-166Q46-142 98-134M0-219Q63-182 129-177" stroke-width="1.2"/></g>
+    <g id="web" stroke="#6075a9" fill="none">
+      <use href="#arm" transform="rotate(0)"/>
+      <use href="#arm" transform="rotate(36)"/>
+      <use href="#arm" transform="rotate(72)"/>
+      <use href="#arm" transform="rotate(108)"/>
+      <use href="#arm" transform="rotate(144)"/>
+      <use href="#arm" transform="rotate(180)"/>
+      <use href="#arm" transform="rotate(216)"/>
+      <use href="#arm" transform="rotate(252)"/>
+      <use href="#arm" transform="rotate(288)"/>
+      <use href="#arm" transform="rotate(324)"/>
+    </g>
+    <g id="arrow" fill="#e8cd80"><path d="M-9-75L0-89L9-75H3V-59H-3V-75Z"/></g>
+    <g id="stick">
+      <circle r="96" fill="#101825" stroke="#a14036" stroke-width="3"/>
+      <circle r="90" fill="none" stroke="#db7447" stroke-width="1.2"/>
+      <use href="#arrow" transform="rotate(0)"/>
+      <use href="#arrow" transform="rotate(45)"/>
+      <use href="#arrow" transform="rotate(90)"/>
+      <use href="#arrow" transform="rotate(135)"/>
+      <use href="#arrow" transform="rotate(180)"/>
+      <use href="#arrow" transform="rotate(225)"/>
+      <use href="#arrow" transform="rotate(270)"/>
+      <use href="#arrow" transform="rotate(315)"/>
+      <circle r="55" fill="#202737" stroke="#595e65" stroke-width="2"/>
+      <circle r="48" fill="#141820" stroke="#404759"/>
+      <circle r="39" fill="#080b13"/>
+      <circle r="34" cy="-4" fill="url(#grip)" stroke="#05080e" stroke-width="2"/>
+      <ellipse cx="-13" cy="-21" rx="8" ry="3" transform="rotate(-32 -13 -21)" fill="#b9c9cf" opacity=".48"/>
+    </g>
+  </defs>
+  <rect width="1200" height="510" rx="18" fill="#0c141b"/>
+  <g font-family="Arial, Helvetica, sans-serif">
+    <text x="30" y="37" fill="#f5efd7" font-size="26" font-weight="700" letter-spacing="2.4">BLACK WIDOW</text>
+    <text x="1170" y="36" text-anchor="end" fill="#c1cbd1" font-size="16" letter-spacing="1.1">ARCADE CONTROLS / GAMEPAD DEFAULTS</text>
+    <rect x="20" y="54" width="1160" height="357" rx="22" fill="url(#frame)" stroke="#526169"/>
+    <rect x="32" y="65" width="1136" height="335" rx="15" fill="#080d10"/>
+    <g transform="translate(50 74)">
+      <g clip-path="url(#face)" fill-rule="evenodd">
+        <rect width="1100" height="318" fill="#0c1523"/>
+        <g opacity=".61">
+          <use href="#web" transform="translate(568 160) scale(2.75 1.65)"/>
+          <use href="#web" transform="translate(0 10) scale(1.7)"/>
+          <use href="#web" transform="translate(1100 319) scale(1.8)"/>
+        </g>
+        <g fill="#07111b" stroke="#c5734e" stroke-width="2">
+          <path d="M0 26H117L156 65V254L119 292H0"/>
+          <path d="M174 0L212 41H399L441 0M174 318L211 278H399L441 318"/>
+          <path d="M703 0L744 41H932L970 0M703 318L744 278H932L970 318"/>
+        </g>
+        <g transform="translate(570 157)" stroke="#d65441" fill="#0b1019" stroke-linejoin="round">
+          <g id="legs" fill="none" stroke-width="7">
+            <path d="M22 18L77-47L82-103L52-148M30 27L92 6L115-57L111-94M32 40L93 59L128 43L155 9M24 50L59 100L114 125L163 95"/>
+          </g>
+          <use href="#legs" transform="scale(-1 1)"/>
+          <path stroke-width="4" d="M0 14C-73 14-67-88 0-88S73 14 0 14Z"/>
+          <circle r="33" cy="38" stroke-width="4"/>
+          <path d="M-16 67L-12 87L-2 79M16 67L12 87L2 79" fill="none" stroke-width="5"/>
+          <path d="M-23-61H23L3-34L21-10H-21L-3-34Z" fill="#ed493c"/>
+          <path d="M-13 44L-5 47M13 44L5 47" stroke="#fdd66d" stroke-width="4"/>
+        </g>
+        <g transform="translate(75 0)" fill="#fdf1cf" font-weight="700" font-size="16" text-anchor="middle" letter-spacing="1">
+          <text y="82">1 PLAYER</text><use href="#start" y="116"/>
+          <text y="196">2 PLAYERS</text><use href="#start" y="230"/>
+        </g>
+        <use href="#stick" x="305" y="160"/><use href="#stick" x="836" y="160"/>
+        <g fill="#ffdd89" font-size="22" font-weight="700" letter-spacing="3.5" text-anchor="middle">
+          <text x="305" y="31">MOVE</text><text x="836" y="31">FIRE</text>
+        </g>
+      </g>
+      <rect width="1100" height="318" rx="8" fill="none" stroke="#b8a489" stroke-width="1.4"/>
+    </g>
+    <g text-anchor="middle">
+      <g fill="#f6efd6" font-size="18" font-weight="700">
+        <text x="155" y="439">1 / 2 PLAYERS</text>
+        <text x="392" y="439">MOVE</text>
+        <text x="652" y="439">FIRE LEFT / RIGHT</text>
+        <text x="936" y="439">FIRE UP / DOWN</text>
+      </g>
+      <g fill="#a9d2dd" font-size="17">
+        <text x="155" y="462">Start / Select</text>
+        <text x="392" y="462">D-Pad</text>
+        <text x="652" y="462">Y / A</text>
+        <text x="936" y="462">X / B</text>
+      </g>
+    </g>
+    <path d="M30 477H1170" stroke="#35434c"/>
+    <text x="30" y="499" fill="#bbc6ca" font-size="15">Left stick moves. Right stick fires. Both accept diagonal directions.</text>
+    <text x="1170" y="499" text-anchor="end" fill="#f5edd0" font-size="16" font-weight="700">COIN / R&#160;&#160;&#160;&#160; PAUSE / L</text>
+  </g>
+</svg>

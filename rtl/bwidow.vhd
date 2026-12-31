@@ -1,8 +1,6 @@
---=============================================================================--
--- Black Widow logic. Everything from here should be implementation-agnostic.
---===========================================================================--
-
--- Black Widow arcade hardware implemented in an FPGA
+-- Black Widow, Gravitar and Lunar Battle CPU, memory, POKEYs and AVG.
+-- Videodr0me added the watchdog and revised the address decoder,
+-- POKEY inputs and EAROM interface in 2026.
 -- (C) 2012 Jeroen Domburg (jeroen AT spritesmods.com)
 -- 
 -- This program is free software: you can redistribute it and/or modify
@@ -29,39 +27,50 @@ use work.pkg_bwidow.all;
 entity bwidow is
   port(
 		reset_h   : in    std_logic;
+		nvram_loading : in  std_logic;
+		wd_reset      : out std_logic;
 		clk			: in    std_logic; -- 12.096 MHz
 		pause_h   : in    std_logic;
-		analog_sound_out    : out std_logic_vector(7 downto 0);
-		analog_x14_out  : out std_logic_vector(13 downto 0);
-		analog_y14_out  : out std_logic_vector(13 downto 0);
+		pokeya_audio    : out std_logic_vector(7 downto 0);
+		pokeyb_audio    : out std_logic_vector(7 downto 0);
+		analog_x_out    : out std_logic_vector(15 downto 0);
+		analog_y_out    : out std_logic_vector(15 downto 0);
 		analog_z_out    : out std_logic_vector(7 downto 0);
 		rgb_out    : out std_logic_vector(2 downto 0);
 		is_dot_out : out std_logic;
 		avg_halted_out : out std_logic;
-		--buttons				 : in std_logic_vector(14 downto 0);
+		avg_source_tick : out std_logic;
 		SW_B4				 : in std_logic_vector(7 downto 0);
 		SW_D4				 : in std_logic_vector(7 downto 0);
 		dn_addr           : in 	std_logic_vector(15 downto 0);
 		dn_data         	 : in 	std_logic_vector(7 downto 0);
 		dn_wr				 : in 	std_logic	;
 		input_0        : in  std_logic_vector( 7 downto 0);
-		--input_1        : in  std_logic_vector( 7 downto 0);
-		--input_2        : in  std_logic_vector( 7 downto 0);
 		input_3        : in  std_logic_vector( 7 downto 0);
 		input_4        : in  std_logic_vector( 7 downto 0);
 
 		dbg				 : out std_logic_vector(15 downto 0);
 		
-		-- HISCORE
-		hs_address   : in  std_logic_vector(15 downto 0);
-		hs_data_out  : out std_logic_vector(7 downto 0);
-		hs_data_in   : in  std_logic_vector(7 downto 0);
-		hs_write     : in  std_logic
+		page_write    : out std_logic;
+		page_addr     : out std_logic_vector(7 downto 0);
+		write_zero    : out std_logic;
+		cpu_pc        : out std_logic_vector(15 downto 0);
+		cpu_acc       : out std_logic_vector(4 downto 0);
+		ram_swap      : out std_logic;
+		ram_addr      : in  std_logic_vector(10 downto 0);
+		ram_data      : out std_logic_vector(7 downto 0);
+		earom_addr    : out std_logic_vector(5 downto 0);
+		earom_din     : out std_logic_vector(7 downto 0);
+		earom_wr      : out std_logic;
+		earom_ctrl_wr : out std_logic;
+		earom_dout    : in  std_logic_vector(7 downto 0);
+		earom_reset   : out std_logic
 		
 	);
 end bwidow;
 
 architecture Behaviour of bwidow is
+	signal cpu_regs : std_logic_vector(63 downto 0);
 	signal c_addr			: std_logic_vector(23 downto 0);
 	signal c_din			: std_logic_vector(7 downto 0);
 	signal c_dout			: std_logic_vector(7 downto 0);
@@ -73,33 +82,43 @@ architecture Behaviour of bwidow is
 	signal pgmrom_addr	: std_logic_vector(15 downto 0);
 	signal pgmram_addr	: std_logic_vector(10 downto 0);
 	signal avgmem_addr	: std_logic_vector(15 downto 0);
-	signal earom_dout		: std_logic_vector(7 downto 0);
 	signal pokeya_dout	: std_logic_vector(7 downto 0);
 	signal pokeyb_dout	: std_logic_vector(7 downto 0);
+	signal pokeya_pins	: std_logic_vector(7 downto 0);
+	signal pokeyb_pins	: std_logic_vector(7 downto 0);
 	signal pokeya_cs_l	: std_logic;
 	signal pokeyb_cs_l	: std_logic;
 	signal pgmram_cs_l	: std_logic;
 	signal avgmem_cs_l	: std_logic;
-	signal earom_write_l	: std_logic;
-	signal earom_con_l	: std_logic;
-	signal pokeya_audio	: std_logic_vector(7 downto 0);
-	signal pokeyb_audio	: std_logic_vector(7 downto 0);
+	signal earom_select : std_logic;
 	signal latchin_a		: std_logic_vector(7 downto 0);
 	signal latchin_b		: std_logic_vector(7 downto 0);
 	signal latchin_c		: std_logic_vector(7 downto 0);
 	signal latchout		: std_logic_vector(7 downto 0) := (others => '0');
-	signal cnt_3khz		: std_logic_vector(8 downto 0);
-	signal ena_1_5M		: std_logic;
+	signal cnt_3khz		: std_logic_vector(8 downto 0) := (others => '0');
+	signal ena_1_5M		: std_logic := '0';
+	signal master_ce, cpu_ce : std_logic;
 	signal reset_l			: std_logic;
+	signal watchdog_count	: std_logic_vector(7 downto 0) := (others => '0');
+	signal watchdog_reset	: std_logic := '0';
+	signal p3_write		: std_logic;
 	signal avg_rst			: std_logic;
 	signal avg_go			: std_logic;
 	signal avg_halted		: std_logic;
 	signal avg_dbg			: std_logic_vector(15 downto 0);
-	signal clkdiv			: std_logic_vector(2 downto 0);
-	signal irqctr			: std_logic_vector(3 downto 0);
+	signal clkdiv			: std_logic_vector(2 downto 0) := (others => '0');
+	signal irqctr			: std_logic_vector(3 downto 0) := (others => '0');
 	signal intack_l		: std_logic;
-	signal service_btnst	: std_logic;
 begin
+	-- ALLPOT inverts the input pins. The MRA supplies the bytes the CPU reads.
+	pokeya_pins <= not SW_D4;
+	pokeyb_pins <= not SW_B4;
+
+	-- Finish the current 6502 write sequence before stopping on a read cycle.
+	master_ce <= not pause_h or reset_h or not c_rw_l;
+	cpu_ce <= ena_1_5M and master_ce;
+	avg_source_tick <= master_ce;
+
 	pokeya: pokey port map (
 		ADDR      => c_addr(3 downto 0),
 		DIN       => c_dout,
@@ -109,8 +128,8 @@ begin
 		CS        => '1',
 		CS_L      => pokeya_cs_l,
 		AUDIO_OUT => pokeya_audio,
-		PIN       => SW_D4, -- DIP bank D4
-		ENA       => ena_1_5M,
+		PIN       => pokeya_pins,
+		ENA       => cpu_ce,
 		CLK       => clk
 	);
 
@@ -123,8 +142,8 @@ begin
 		CS        => '1',
 		CS_L      => pokeyb_cs_l,
 		AUDIO_OUT => pokeyb_audio,
-		PIN       => SW_B4,
-		ENA       => ena_1_5M,
+		PIN       => pokeyb_pins,
+		ENA       => cpu_ce,
 		CLK       => clk
 	);
 
@@ -132,9 +151,9 @@ begin
 		Mode    => "00",
 		BCD_en  => '1',
 		Res_n   => reset_l,
-		Enable  => ena_1_5M,
+		Enable  => cpu_ce,
 		Clk     => clk,
-		Rdy     => not pause_h,
+		Rdy     => '1',
 		Abort_n => '1',
 		IRQ_n   => c_irq_l,
 		NMI_n   => '1',
@@ -151,7 +170,7 @@ begin
 		A       => c_addr,
 		DI      => c_din,
 		DO      => c_dout,
-		Regs    => open,
+		Regs    => cpu_regs,
 		DEBUG   => open,
 		NMI_ack => open
 	);
@@ -165,46 +184,32 @@ begin
 		dn_wr =>dn_wr
 	);
 	
-	mypgmram: entity work.dpram2k port map (
-		addr_a		=> pgmram_addr,
-		data_in_a	=> c_dout,
-		data_out_a	=> pgmram_dout,
-		ena_a			=> '1',
-		cs_l_a		=> pgmram_cs_l, -- Keep the RAM port clock-enabled.
-		rw_l_a 		=> c_rw_l,
-		clk_a			=> clk,
-		
-		addr_b		=> hs_address(10 downto 0),
-		data_in_b	=> hs_data_in,
-		data_out_b	=> hs_data_out,
-		ena_b			=> '1',
-		we_b			=> hs_write,
-		clk_b			=> clk
-	);
-	
-	myearom: earom port map (
-		reset_l	=> reset_l,
-		clk		=> clk,
-		data_in	=> c_dout,
-		data_out => earom_dout,
-		addr		=> c_addr(5 downto 0),
-		write_l	=> earom_write_l,
-		con_l		=> earom_con_l
+	mypgmram: entity work.dpram generic map (11, 8) port map (
+		clock_a   => clk,
+		address_a => pgmram_addr,
+		data_a    => c_dout,
+		wren_a    => not pgmram_cs_l and not c_rw_l,
+		q_a       => pgmram_dout,
+		clock_b   => clk,
+		address_b => ram_addr,
+		enable_b  => '1',
+		q_b       => ram_data
 	);
 
 	myavg: avg port map (
+		master_ce => master_ce,
 		clk => clk,
-		clken => ena_1_5M,
+		clken => cpu_ce,
 		cpu_data_in => avg_dout,
 		cpu_data_out => c_dout,
 		cpu_addr => avgmem_addr(13 downto 0),
 		cpu_cs_l => avgmem_cs_l,
 		cpu_rw_l => c_rw_l,
-		vgrst => reset_h or avg_rst,
+		vgrst => not reset_l or avg_rst,
 		vggo => avg_go,
 		halted => avg_halted,
-		xout14 => analog_x14_out,
-		yout14 => analog_y14_out,
+		xout => analog_x_out,
+		yout => analog_y_out,
 		zout => analog_z_out,
 		rgbout => rgb_out,
 		is_dot_out => is_dot_out,
@@ -240,15 +245,38 @@ begin
 						'0' when c_addr(15 downto 12)="0011" else
 						'0' when c_addr(15 downto 11)="00101" else
 						'0' when c_addr(15 downto 11)="00100" else '1';
-	earom_write_l <= '0' when c_addr(15 downto 6)="1000100101" else '1';
-	earom_con_l <= '0' when c_addr(15 downto 6)="1000100100" else '1';
-	intack_l <= '0' when c_addr(15 downto 6)="1000100011" else '1';
-	avg_go <= '1' when c_addr(15 downto 6)="1000100001" else '0';
-	avg_rst <= '1' when c_addr(15 downto 6)="1000100010" else '0';
+
+	-- SP-234, sheets 6A and 6B. P3 ignores A10 and A9. Writes to $8900
+	-- latch control at K2 and $8940-$897F latch the address and data at P2 and J2.
+	-- Writes always finish before pause. Decode them from the 1.5 MHz enable
+	-- so the EAROM save request is independent of the pause decision.
+	page_write <= ena_1_5M and reset_l and not c_rw_l when c_addr(15 downto 8) = x"01" else '0';
+	page_addr  <= c_addr(7 downto 0);
+	write_zero <= '1' when c_dout = x"00" else '0';
+	cpu_pc     <= cpu_regs(63 downto 48);
+	cpu_acc    <= cpu_regs(4 downto 0);
+	ram_swap   <= latchout(2);
+
+	earom_reset   <= not reset_l;
+	earom_addr    <= c_addr(5 downto 0);
+	earom_din     <= c_dout;
+	earom_select  <= ena_1_5M and reset_l and not c_rw_l when c_addr(15 downto 11)="10001" else '0';
+	earom_ctrl_wr <= earom_select when c_addr(8 downto 6)="100" else '0';
+	earom_wr      <= earom_select when c_addr(8 downto 6)="101" else '0';
+
+	-- Unlike MAME's fixed addresses, P3 on the SP-234 schematic (sheet 6A)
+	-- selects GO, RESET and INTACK from A8..A6 on writes to $8800..$8FFF.
+	p3_write <= '1' when c_rw_l='0' and c_addr(15 downto 11)="10001" else '0';
+	avg_go   <= p3_write when c_addr(8 downto 6)="001" else '0';
+	avg_rst  <= p3_write when c_addr(8 downto 6)="010" else '0';
+	intack_l <= not p3_write when c_addr(8 downto 6)="011" else '1';
 	
 	process(clk) begin
 		if clk'EVENT and clk='1' then
-			if c_addr(15 downto 12)="1000100000" and c_rw_l='0' then
+			if reset_l='0' then
+				latchout <= (others => '0');
+			elsif cpu_ce = '1' and c_rw_l = '0' and
+			      c_addr(15 downto 11) = "10001" and c_addr(8 downto 6) = "000" then
 				latchout <= c_dout;
 			end if;
 		end if;
@@ -256,17 +284,39 @@ begin
 
 	dbg<=avg_dbg;
 	
-	analog_sound_out<=(("0"&pokeya_audio(7 downto 1))+("0"&pokeyb_audio(7 downto 1)));
-	
 	-- CPU-to-local address mapping
 	pgmrom_addr<=c_addr(15 downto 0);
 	avgmem_addr<= c_addr(15 downto 0)-"10000000000000"; -- $2000-based AVG window
-	pgmram_addr(10)<=c_addr(10) xor latchout(2); -- Bank select
+	-- On SP-234 sheets 6B and 7A, B6 XORs A10 with bit 2 of R9.
+	pgmram_addr(10)<=c_addr(10) xor latchout(2);
 	pgmram_addr(9 downto 0)<=c_addr(9 downto 0);
 	
-	-- Reset and CPU input latches
-	reset_l <= not reset_h;
+	-- SP-234, sheets 5B and 6A. H4 counts falling edges of the 3 kHz
+	-- clock. Its high bit clocks K3 on tick 128 and every 256 ticks after.
+	-- The CPU waits for this reset when leaving self-test.
+	process(clk) begin
+		if rising_edge(clk) then
+			if reset_h='1' then
+				watchdog_count <= (others => '0');
+				watchdog_reset <= '0';
+			elsif cpu_ce='1' then
+				-- MAME ignores writes to $8980, which clear H4 through WDCLR on the
+				-- SP-234 schematic (sheet 5B). P3 ignores A10, A9 and A5..A0.
+				if c_rw_l='0' and c_addr(15 downto 11)="10001" and c_addr(8 downto 6)="110" then
+					watchdog_count <= (others => '0');
+				elsif cnt_3khz="000000000" then
+					watchdog_count <= watchdog_count + 1;
+					if watchdog_count=x"7F" then
+						watchdog_reset <= not watchdog_reset;
+					end if;
+				end if;
+			end if;
+		end if;
+	end process;
+	wd_reset <= watchdog_reset;
+	reset_l  <= not (reset_h or watchdog_reset or nvram_loading);
 
+	-- CPU input latches
 	latchin_c(7)<=cnt_3khz(8);
 	latchin_c(6)<=avg_halted;
 	latchin_c(5 downto 0)<=input_0(5 downto 0);
@@ -278,19 +328,21 @@ begin
 
 	-- Generate the 1.512 MHz CPU enable and service timer/IRQ counters.
 	process(clk) begin
-		if clk'EVENT and clk='1' then
-			clkdiv<=clkdiv+"001";
-			if (clkdiv="000") then
-				ena_1_5M<='1';
-				cnt_3khz<=cnt_3khz+"000000001";
-				if cnt_3KHz="000000000" and intack_l='1' and c_irq_l='1' then
-					irqctr<=irqctr+"0001";
+		if rising_edge(clk) then
+			if master_ce='1' then
+				clkdiv<=clkdiv+"001";
+				if (clkdiv="000") then
+					ena_1_5M<='1';
+					cnt_3khz<=cnt_3khz+"000000001";
+					if cnt_3KHz="000000000" and intack_l='1' and c_irq_l='1' then
+						irqctr<=irqctr+"0001";
+					end if;
+				else
+					ena_1_5M<='0';
 				end if;
-			else
-				ena_1_5M<='0';
-			end if;
-			if intack_l='0' then
-				irqctr<="0000";
+				if intack_l='0' then
+					irqctr<="0000";
+				end if;
 			end if;
 		end if;
 	end process;

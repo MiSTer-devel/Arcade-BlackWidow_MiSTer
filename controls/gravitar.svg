@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="510" viewBox="0 0 1200 510" role="img" aria-labelledby="title description">
+  <title id="title">Gravitar / Lunar Battle cabinet controls and MiSTer gamepad defaults</title>
+  <desc id="description">Gravitar's five buttons turn the ship, apply thrust, fire and operate the tractor beam and shield. Lunar Battle uses the same MiSTer controls.</desc>
+  <defs>
+    <linearGradient id="frame" x2="0" y2="1">
+      <stop stop-color="#29343c"/><stop offset="1" stop-color="#141d23"/>
+    </linearGradient>
+    <radialGradient id="cap" cx=".35" cy=".22" r=".86">
+      <stop stop-color="#fff3a2"/><stop offset=".46" stop-color="#e0d56a"/><stop offset="1" stop-color="#a79b40"/>
+    </radialGradient>
+    <clipPath id="face"><rect width="1100" height="318" rx="8"/></clipPath>
+    <g id="button">
+      <ellipse cy="2" rx="31" ry="30" fill="#25252b" stroke="#272530" stroke-width="1.5"/>
+      <ellipse cy="1" rx="28" ry="27" fill="#8d843e" stroke="#ddcf6d" stroke-width="1.6"/>
+      <ellipse cy="-2" rx="25" ry="24" fill="#e2d56c" stroke="#9e9242"/>
+      <ellipse cy="-4" rx="20" ry="19" fill="url(#cap)" stroke="#b6a74b" stroke-width="1.2"/>
+      <path d="M-15-10Q-11-20 1-20" fill="none" stroke="#fff4b1" stroke-width="2" stroke-linecap="round"/>
+    </g>
+    <radialGradient id="led" cx=".35" cy=".35"><stop stop-color="#ffb5a2"/><stop offset=".54" stop-color="#fa4638"/><stop offset="1" stop-color="#941e26"/></radialGradient>
+    <g id="start">
+      <circle r="24" fill="#141820" stroke="#11151d" stroke-width="2"/>
+      <circle r="20" fill="#171c26" stroke="#48505d" stroke-width="2"/>
+      <circle r="13" fill="#05090e" stroke="#454a50"/>
+      <circle cy="-1" r="10" fill="url(#led)" stroke="#480b0e"/>
+    </g>
+    <path id="star" d="M0-5L1-1L5 0L1 1L0 5L-1 1L-5 0L-1-1Z" fill="#ceeaf2"/>
+    <pattern id="stars" width="237" height="153" patternUnits="userSpaceOnUse">
+      <use href="#star" x="200" y="12"/><use href="#star" x="32" y="80"/>
+      <path d="M29 9h2M96 60h2M76 22h3M153 103h2M99 143h2M189 84h1M213 111h3M78 104h1M156 16h3M45 121h1" stroke="#abd2e3" stroke-width="2"/>
+    </pattern>
+    <path id="land" d="M0 192L71 226L132 211L177 244L224 232L272 260L298 252L341 277L398 260L438 305L528 263L610 290L663 257L731 285L805 256L841 253L901 217L976 235L1047 180L1100 196V378H0Z"/>
+  </defs>
+  <rect width="1200" height="510" rx="18" fill="#0c141b"/>
+  <g font-family="Arial, Helvetica, sans-serif">
+    <text x="30" y="37" fill="#f5efd7" font-size="26" font-weight="700" letter-spacing="2.4">GRAVITAR / LUNAR BATTLE</text>
+    <text x="1170" y="36" text-anchor="end" fill="#c1cbd1" font-size="16" letter-spacing="1.1">ARCADE CONTROLS / GAMEPAD DEFAULTS</text>
+    <rect x="20" y="54" width="1160" height="357" rx="22" fill="url(#frame)" stroke="#526169"/>
+    <rect x="32" y="65" width="1136" height="335" rx="15" fill="#080d10"/>
+    <g transform="translate(50 74)">
+      <g clip-path="url(#face)" fill-rule="evenodd">
+        <rect width="1100" height="318" fill="#0c1930"/>
+        <rect width="1100" height="318" fill="url(#stars)"/>
+        <g transform="translate(561 78) rotate(-17)">
+          <circle r="124" fill="#143a57" stroke="#40b7cf" stroke-width="2"/>
+          <path d="M-112-48Q-40-71 22-53L71-47L111-55M-113 49Q8 10 119 35M-102 70Q0 41 96 79M-96 77Q0 55 90 83" fill="none" stroke="#225676" stroke-width="8"/>
+          <g fill="#20334e" stroke="#f1bb70" stroke-width="2.4" stroke-linejoin="round">
+            <path d="M-103 40L28-40L119-12L4 13L-31 50L-42 17Z"/>
+            <path d="M-65 19L28-40L4 13L119-12L-15-9L-42 17M28-40L57-14M-30 47L-27 5"/>
+            <path d="M-14-14L16-33L7-14Z" fill="#60cfed"/>
+          </g>
+          <path d="M-85 28L-143 50M-76 33L-111 48M-47 32L-106 67M-42 44L-102 80" stroke="#ee7e4c" stroke-width="3"/>
+        </g>
+        <use href="#land" fill="#b24733"/><use href="#land" y="9" fill="#e68142"/><use href="#land" y="19" fill="#e9b957"/>
+        <use href="#land" y="24" fill="#753746"/><use href="#land" y="39" fill="#191f33"/>
+        <path d="M0 31H94L139 76V218L103 246H0" fill="#07111d" stroke="#3fa5b9" stroke-width="2"/>
+        <g transform="translate(67 0)" fill="#fdf1cf" font-weight="700" font-size="16" text-anchor="middle" letter-spacing="1">
+          <text y="73">1 PLAYER</text><use href="#start" y="107"/>
+          <text y="173">2 PLAYERS</text><use href="#start" y="207"/>
+        </g>
+        <g fill="#111b2d" stroke="#47b3cd" stroke-width="2">
+          <rect x="176" y="78" width="235" height="136" rx="66"/>
+          <path d="M792 78H939Q1004 78 1004 144Q1004 211 939 211H887L848 268H708Q659 267 659 220Q659 190 698 173L732 159Q723 78 792 78Z"/>
+        </g>
+        <g fill="#fbe8b6" font-size="17" font-weight="700" letter-spacing="1.25" text-anchor="middle">
+          <text x="237" y="121">LEFT</text><text x="351" y="121">RIGHT</text>
+          <text x="802" y="119">THRUST</text><text x="935" y="119">FIRE</text>
+          <text x="792" y="219" font-size="16">TRACTOR</text><text x="792" y="241" font-size="16">SHIELD</text>
+        </g>
+        <use href="#button" x="237" y="162"/><use href="#button" x="351" y="162"/>
+        <use href="#button" x="802" y="161"/><use href="#button" x="935" y="161"/>
+        <use href="#button" x="709" y="219"/>
+        <path d="M280 160H309M287 153L280 160L287 167M302 153L309 160L302 167" fill="none" stroke="#72d9db" stroke-width="2.5"/>
+      </g>
+      <rect width="1100" height="318" rx="8" fill="none" stroke="#4d92ad" stroke-width="1.4"/>
+    </g>
+    <g text-anchor="middle">
+      <g fill="#f6efd6" font-size="18" font-weight="700">
+        <text x="159" y="439">1 / 2 PLAYERS</text>
+        <text x="407" y="439">ROTATE LEFT / RIGHT</text>
+        <text x="657" y="439">TRACTOR / SHIELD</text>
+        <text x="870" y="439">THRUST</text>
+        <text x="1054" y="439">FIRE</text>
+      </g>
+      <g fill="#a9d2dd" font-size="17">
+        <text x="159" y="462">Start / Select</text>
+        <text x="407" y="462">D-Pad Left / Right</text>
+        <text x="657" y="462">Y</text>
+        <text x="870" y="462">B</text>
+        <text x="1054" y="462">A</text>
+      </g>
+    </g>
+    <path d="M30 477H1170" stroke="#35434c"/>
+    <text x="30" y="499" fill="#bbc6ca" font-size="15">Gravitar cabinet controls. Lunar Battle uses the same MiSTer assignments.</text>
+    <text x="1170" y="499" text-anchor="end" fill="#f5edd0" font-size="16" font-weight="700">COIN / R&#160;&#160;&#160;&#160; PAUSE / L</text>
+  </g>
+</svg>

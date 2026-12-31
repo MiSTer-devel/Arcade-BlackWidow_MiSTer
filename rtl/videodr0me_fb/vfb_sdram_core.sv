@@ -1,37 +1,75 @@
 // ============================================================================
 // Open-row 32-bit to 16-bit SDR SDRAM controller.
+// SPDX-License-Identifier: GPL-2.0-or-later
 //
 // The command engine is derived from ultraembedded/core_sdram_axi4
 // (Copyright 2015-2019 Ultra-Embedded.com, GPL-2.0-or-later) and adapted
-// for this core's single request stream, Cyclone V I/O, 125 MHz clock, and
-// common MiSTer 32 MB SDRAM layout.
+// in 2026 by Videodr0me for this core's single FIFO client, Cyclone V I/O,
+// renderer clock, and common MiSTer 32 MB SDRAM layout.
 //
 // Consecutive 32-bit accesses to an open row are accepted every two clocks,
 // saturating the 16-bit data bus. All four SDRAM banks retain their active
 // rows until a row miss or refresh requires precharge.
+//
+// MiSTer SDRAM interface and timing assumptions
+//
+// This core targets the primary DE10-Nano SDRAM connector and a standard
+// MiSTer module of at least 32 MB. The line store uses the common 32 MB
+// address geometry and occupies 1 MiB.
+//
+// Module    Example population of 16-bit SDR SDRAM devices
+//  32 MB    1 x Alliance AS4C16M16SA or Winbond W9825G6KH
+//  64 MB    1 x Alliance AS4C32M16SB
+// 128 MB    2 x Alliance AS4C32M16SB
+//
+// We assume the module passes MiSTer MemTest at 130 MHz or higher with
+// zero errors. This core runs at 125 MHz.
+//
+// Following common MiSTer practice, this core, MemTest and Saturn use
+// an inverted SDRAM clock, CAS latency 3 and the same first read sample
+// edge. For a READ issued on rising controller edge N, the controller samples
+// DQ on N+4 and N+5 and returns the assembled pair on N+7.
+//
+// The controllers differ in burst length and row management. MemTest
+// uses four-word bursts with auto-precharge. Saturn uses single-word
+// accesses. This core uses two-word bursts and keeps one row open per
+// bank until a row conflict or refresh.
+//
+// The MiSTer framework requests fast I/O registers. As in MemTest and
+// Saturn, the project omits external SDRAM I/O delays from the SDC.
+// MemTest screens the module. Internal timing reports leave the external
+// setup and hold margins unverified.
+//
+// https://github.com/MiSTer-devel/Hardware_MiSTer
+// https://github.com/MiSTer-devel/MemTest_MiSTer
+// https://github.com/MiSTer-devel/Saturn_MiSTer
 // ============================================================================
+
+`default_nettype none
 
 module vfb_sdram_core #(
 	parameter integer SDRAM_MHZ          = 125,
-	parameter integer SDRAM_ADDR_W       = 24,
-	parameter integer SDRAM_COL_W        = 9,
-	parameter integer SDRAM_READ_LATENCY = 3
+	parameter integer SDRAM_ADDR_W       =  24,
+	parameter integer SDRAM_COL_W        =   9,
+	parameter integer SDRAM_READ_LATENCY =   3
 ) (
-	input  logic        clk_sys,
-	input  logic        reset,
+	input  wire         clk_sys,
+	input  wire         reset,
 
-	input  logic        req_valid,
-	input  logic        req_write,
-	input  logic [31:0] req_addr,
-	input  logic [31:0] req_wdata,
-	input  logic [3:0]  req_be,
+	// Hold req_valid, req_write and req_addr stable through the req_ready edge.
+	// For writes, hold req_wdata and req_be through that edge as well.
+	input  wire         req_valid,
+	input  wire         req_write,
+	input  wire  [31:0] req_addr,
+	input  wire  [31:0] req_wdata,
+	input  wire  [3:0]  req_be,
 	output logic        req_ready,
 
 	output logic        rsp_valid,
 	output logic [31:0] rsp_rdata,
 	output logic        init_done,
 
-	input  logic [15:0] sdram_data_in,
+	input  wire  [15:0] sdram_data_in,
 	output logic [15:0] sdram_data_out,
 	output logic        sdram_data_oe,
 	output logic        sdram_cke,
@@ -44,21 +82,18 @@ module vfb_sdram_core #(
 	output logic [1:0]  sdram_ba
 );
 
-	localparam integer BANK_W = 2;
-	localparam integer BANKS = 1 << BANK_W;
-	localparam integer ROW_W = SDRAM_ADDR_W - SDRAM_COL_W - BANK_W;
-	localparam integer REFRESH_ROWS = 1 << ROW_W;
-	localparam integer START_DELAY = SDRAM_MHZ * 100; // 100 us
-	localparam integer REFRESH_CYCLES =
-		((64000 * SDRAM_MHZ) / REFRESH_ROWS) - 1;
-	localparam [16:0] START_TIMER_LOAD =
-		17'(START_DELAY + 100);
-	localparam integer CYCLE_NS = 1000 / SDRAM_MHZ;
-	localparam integer TRCD_CYCLES = (20 + CYCLE_NS - 1) / CYCLE_NS;
-	localparam integer TRP_CYCLES  = (20 + CYCLE_NS - 1) / CYCLE_NS;
-	localparam integer TRFC_CYCLES = (60 + CYCLE_NS - 1) / CYCLE_NS;
-	localparam [2:0] CAS_CODE =
-		(SDRAM_READ_LATENCY >= 3) ? 3'b011 : 3'b010;
+	localparam integer BANK_W           = 2;
+	localparam integer BANKS            = 1 << BANK_W;
+	localparam integer ROW_W            = SDRAM_ADDR_W - SDRAM_COL_W - BANK_W;
+	localparam integer REFRESH_ROWS     = 1 << ROW_W;
+	localparam integer START_DELAY      = SDRAM_MHZ * 100; // 100 us
+	localparam integer REFRESH_CYCLES   = ((64000 * SDRAM_MHZ) / REFRESH_ROWS) - 1;
+	localparam [16:0]  START_TIMER_LOAD = 17'(START_DELAY + 100);
+	localparam integer CYCLE_NS         = 1000 / SDRAM_MHZ;
+	localparam integer TRCD_CYCLES      = (20 + CYCLE_NS - 1) / CYCLE_NS;
+	localparam integer TRP_CYCLES       = (20 + CYCLE_NS - 1) / CYCLE_NS;
+	localparam integer TRFC_CYCLES      = (60 + CYCLE_NS - 1) / CYCLE_NS;
+	localparam [2:0]   CAS_CODE         = (SDRAM_READ_LATENCY >= 3) ? 3'b011 : 3'b010;
 
 	localparam [3:0] CMD_NOP       = 4'b0111;
 	localparam [3:0] CMD_ACTIVE    = 4'b0011;
@@ -69,8 +104,7 @@ module vfb_sdram_core #(
 	localparam [3:0] CMD_MODE      = 4'b0000;
 
 	// Sequential burst, burst length 2, programmed write burst enabled.
-	localparam [12:0] MODE_REG =
-		{3'b000, 1'b0, 2'b00, CAS_CODE, 1'b0, 3'b001};
+	localparam [12:0] MODE_REG = {3'b000, 1'b0, 2'b00, CAS_CODE, 1'b0, 3'b001};
 
 	typedef enum logic [3:0] {
 		ST_INIT,
@@ -91,22 +125,21 @@ module vfb_sdram_core #(
 	state_t next_target;
 	state_t delay_target;
 
-	logic [3:0] delay_count;
-	logic [3:0] next_delay;
-	logic refresh_pending;
+	logic [3:0]  delay_count;
+	logic [3:0]  next_delay;
+	logic        refresh_pending;
 	logic [16:0] refresh_timer;
 
 	logic [BANKS-1:0] row_open;
 	logic [ROW_W-1:0] active_row [0:BANKS-1];
 
-	wire [ROW_W-1:0] request_row =
-		req_addr[SDRAM_ADDR_W:SDRAM_COL_W+3];
-	wire [BANK_W-1:0] request_bank =
-		req_addr[SDRAM_COL_W+2:SDRAM_COL_W+1];
-	wire [SDRAM_COL_W-1:0] request_col =
-		{req_addr[SDRAM_COL_W:2], 1'b0};
-	wire request_row_hit =
-		row_open[request_bank] && active_row[request_bank] == request_row;
+	// req_addr is a byte address aligned to four bytes.
+	// req_addr[SDRAM_ADDR_W:1] addresses 16-bit SDRAM words.
+	wire [ROW_W-1:0]       request_row     = req_addr[SDRAM_ADDR_W:SDRAM_COL_W+3];
+	wire [BANK_W-1:0]      request_bank    = req_addr[SDRAM_COL_W+2:SDRAM_COL_W+1];
+	wire [SDRAM_COL_W-1:0] request_col     = {req_addr[SDRAM_COL_W:2], 1'b0};
+	wire                   request_row_hit = row_open[request_bank] &&
+	                                         active_row[request_bank] == request_row;
 
 	always_comb begin
 		next_state  = state;
@@ -114,13 +147,12 @@ module vfb_sdram_core #(
 
 		case (state)
 			ST_INIT:
-				if (refresh_pending)
-					next_state = ST_IDLE;
+				if (refresh_pending) next_state = ST_IDLE;
 
-			ST_IDLE: begin
+			ST_IDLE:      begin
 				if (refresh_pending) begin
 					next_target = ST_REFRESH;
-					next_state = (|row_open) ? ST_PRECHARGE : ST_REFRESH;
+					next_state  = (|row_open) ? ST_PRECHARGE : ST_REFRESH;
 				end else if (req_valid) begin
 					next_target = req_write ? ST_WRITE0 : ST_READ;
 					if (request_row_hit)
@@ -140,24 +172,21 @@ module vfb_sdram_core #(
 
 			ST_READ_WAIT: begin
 				next_state = ST_IDLE;
-				if (!refresh_pending && req_valid && !req_write &&
-				    request_row_hit)
+				if (!refresh_pending && req_valid && !req_write && request_row_hit)
 					next_state = ST_READ;
 			end
 
 			ST_WRITE0:
 				next_state = ST_WRITE1;
 
-			ST_WRITE1: begin
+			ST_WRITE1:    begin
 				next_state = ST_IDLE;
-				if (!refresh_pending && req_valid && req_write &&
-				    request_row_hit)
+				if (!refresh_pending && req_valid && req_write && request_row_hit)
 					next_state = ST_WRITE0;
 			end
 
 			ST_PRECHARGE:
-				next_state = (target_state == ST_REFRESH)
-					? ST_REFRESH : ST_ACTIVATE;
+				next_state = (target_state == ST_REFRESH) ? ST_REFRESH : ST_ACTIVATE;
 
 			ST_REFRESH:
 				next_state = ST_IDLE;
@@ -178,8 +207,7 @@ module vfb_sdram_core #(
 			ST_REFRESH:   next_delay = TRFC_CYCLES[3:0];
 			ST_READ_WAIT: begin
 				next_delay = SDRAM_READ_LATENCY[3:0];
-				if (!refresh_pending && req_valid && !req_write &&
-				    request_row_hit)
+				if (!refresh_pending && req_valid && !req_write && request_row_hit)
 					next_delay = 4'd0;
 			end
 			ST_DELAY:
@@ -197,10 +225,9 @@ module vfb_sdram_core #(
 			delay_count  <= 4'd0;
 		end else begin
 			target_state <= next_target;
-			if (state != ST_DELAY && next_delay != 0)
-				delay_target <= next_state;
+			if (state != ST_DELAY && next_delay != 0) delay_target <= next_state;
 			delay_count <= next_delay;
-			state <= (next_delay != 0) ? ST_DELAY : next_state;
+			state       <= (next_delay != 0) ? ST_DELAY : next_state;
 		end
 	end
 
@@ -220,75 +247,88 @@ module vfb_sdram_core #(
 			else if (state == ST_REFRESH)
 				refresh_pending <= 1'b0;
 
-			if (state == ST_INIT && refresh_pending)
-				init_done <= 1'b1;
+			if (state == ST_INIT && refresh_pending) init_done <= 1'b1;
 		end
 	end
 
-	logic [3:0] command;
+	logic [3:0]       command;
+	logic [3:0]       init_command_q;
+	logic             init_cke_q;
 	logic [ROW_W-1:0] command_addr;
-	logic [15:0] write_beat_data;
-	logic [1:0]  write_beat_dqm;
-	logic        write_beat_oe;
+	logic [15:0]      write_beat_data;
+	logic [1:0]       write_beat_dqm;
+	logic             write_beat_oe;
+
+	// Predecode initialization commands one clock before the output registers.
 	always_ff @(posedge clk_sys) begin
 		if (reset) begin
-			command        <= CMD_NOP;
-			command_addr   <= '0;
-			sdram_ba       <= 2'd0;
-			sdram_data_out <= 16'd0;
-			sdram_data_oe  <= 1'b0;
-			sdram_dqm      <= 2'b00;
-			sdram_cke      <= 1'b0;
+			init_command_q <= CMD_NOP;
+			init_cke_q     <= 1'b0;
+		end else begin
+			init_cke_q <= (refresh_timer == 17'd51);
+			case (refresh_timer)
+				17'd41:         init_command_q <= CMD_PRECHARGE;
+				17'd31, 17'd21: init_command_q <= CMD_REFRESH;
+				17'd11:         init_command_q <= CMD_MODE;
+				default:        init_command_q <= CMD_NOP;
+			endcase
+		end
+	end
+
+	always_ff @(posedge clk_sys) begin
+		if (reset) begin
+			command         <= CMD_NOP;
+			command_addr    <=    '0;
+			sdram_ba        <=  2'd0;
+			sdram_data_out  <= 16'd0;
+			sdram_data_oe   <=  1'b0;
+			sdram_dqm       <= 2'b00;
+			sdram_cke       <=  1'b0;
 			write_beat_data <= 16'd0;
 			write_beat_dqm  <= 2'b00;
-			write_beat_oe   <= 1'b0;
-			row_open       <= '0;
-			active_row[0]  <= '0;
-			active_row[1]  <= '0;
-			active_row[2]  <= '0;
-			active_row[3]  <= '0;
+			write_beat_oe   <=  1'b0;
+			row_open        <=    '0;
+			active_row[0]   <=    '0;
+			active_row[1]   <=    '0;
+			active_row[2]   <=    '0;
+			active_row[3]   <=    '0;
 		end else begin
 			command        <= CMD_NOP;
-			command_addr   <= '0;
+			command_addr   <=   '0;
 			sdram_ba       <= 2'd0;
 			sdram_data_out <= write_beat_data;
 			sdram_data_oe  <= write_beat_oe;
 			sdram_dqm      <= write_beat_dqm;
-			write_beat_oe  <= 1'b0;
+			write_beat_oe  <=  1'b0;
 			write_beat_dqm <= 2'b00;
 
 			case (state)
-				ST_INIT: begin
-					if (refresh_timer == 17'd50)
-						sdram_cke <= 1'b1;
-					else if (refresh_timer == 17'd40) begin
-						command <= CMD_PRECHARGE;
+				ST_INIT:      begin
+					command <= init_command_q;
+					if (init_cke_q) sdram_cke <= 1'b1;
+					if (init_command_q == CMD_PRECHARGE) begin
 						command_addr[10] <= 1'b1;
-						row_open <= '0;
-					end else if (refresh_timer == 17'd30 ||
-					             refresh_timer == 17'd20) begin
-						command <= CMD_REFRESH;
-					end else if (refresh_timer == 17'd10) begin
-						command <= CMD_MODE;
+						row_open         <=   '0;
+					end else if (init_command_q == CMD_MODE) begin
 						command_addr <= MODE_REG[ROW_W-1:0];
 					end
 				end
 
-				ST_ACTIVATE: begin
-					command      <= CMD_ACTIVE;
-					command_addr <= request_row;
-					sdram_ba     <= request_bank;
+				ST_ACTIVATE:  begin
+					command                  <= CMD_ACTIVE;
+					command_addr             <= request_row;
+					sdram_ba                 <= request_bank;
 					active_row[request_bank] <= request_row;
-					row_open[request_bank] <= 1'b1;
+					row_open[request_bank]   <= 1'b1;
 				end
 
 				ST_PRECHARGE: begin
 					command <= CMD_PRECHARGE;
 					if (target_state == ST_REFRESH) begin
 						command_addr[10] <= 1'b1;
-						row_open <= '0;
+						row_open         <=   '0;
 					end else begin
-						sdram_ba <= request_bank;
+						sdram_ba               <= request_bank;
 						row_open[request_bank] <= 1'b0;
 					end
 				end
@@ -296,22 +336,22 @@ module vfb_sdram_core #(
 				ST_REFRESH:
 					command <= CMD_REFRESH;
 
-				ST_READ: begin
-					command <= CMD_READ;
+				ST_READ:      begin
+					command                       <= CMD_READ;
 					command_addr[SDRAM_COL_W-1:0] <= request_col;
-					command_addr[10] <= 1'b0;
-					sdram_ba <= request_bank;
-					sdram_dqm <= 2'b00;
+					command_addr[10]              <= 1'b0;
+					sdram_ba                      <= request_bank;
+					sdram_dqm                     <= 2'b00;
 				end
 
-				ST_WRITE0: begin
-					command <= CMD_WRITE;
+				ST_WRITE0:    begin
+					command                       <= CMD_WRITE;
 					command_addr[SDRAM_COL_W-1:0] <= request_col;
-					command_addr[10] <= 1'b0;
-					sdram_ba <= request_bank;
+					command_addr[10]              <= 1'b0;
+					sdram_ba                      <= request_bank;
 				end
 
-				default: ;
+				default:      ;
 			endcase
 
 			// Prepare the SDR write data/DQM/OE one cycle before the pin
@@ -329,11 +369,11 @@ module vfb_sdram_core #(
 	end
 
 	always_comb begin
-		sdram_cs  = command[3];
-		sdram_ras = command[2];
-		sdram_cas = command[1];
-		sdram_we  = command[0];
-		sdram_addr = 13'd0;
+		sdram_cs              = command[3];
+		sdram_ras             = command[2];
+		sdram_cas             = command[1];
+		sdram_we              = command[0];
+		sdram_addr            = 13'd0;
 		sdram_addr[ROW_W-1:0] = command_addr;
 	end
 
@@ -341,26 +381,25 @@ module vfb_sdram_core #(
 	(* preserve, dont_merge *) logic [15:0] read_sample_1;
 	logic [15:0] read_sample_2;
 	logic [15:0] read_low;
-	// The SDRAM returns the two BL2 halfwords after CAS latency. The local
-	// isolation register is part of the response assembly latency.
-	logic [SDRAM_READ_LATENCY+3:0] read_pipe;
+	// After CAS, read_sample_0 through read_sample_2 pipeline the BL2 halfwords.
+	// At the response tap, read_low captures the first half as read_sample_2 takes the second.
+	localparam int              READ_RESPONSE_TAP = SDRAM_READ_LATENCY + 3;
+	logic [READ_RESPONSE_TAP:0] read_pipe;
 
 	always_ff @(posedge clk_sys) begin
 		read_sample_0 <= sdram_data_in;
 		read_sample_1 <= read_sample_0;
 		read_sample_2 <= read_sample_1;
-		if (read_pipe[SDRAM_READ_LATENCY+3])
-			read_low <= read_sample_2;
+		if (read_pipe[READ_RESPONSE_TAP]) read_low <= read_sample_2;
 	end
 
 	always_ff @(posedge clk_sys) begin
 		if (reset) begin
-			read_pipe <= '0;
+			read_pipe <=   '0;
 			rsp_valid <= 1'b0;
 		end else begin
-			read_pipe <= {read_pipe[SDRAM_READ_LATENCY+2:0],
-			              (state == ST_READ)};
-			rsp_valid <= read_pipe[SDRAM_READ_LATENCY+3];
+			read_pipe <= {read_pipe[READ_RESPONSE_TAP-1:0], (state == ST_READ)};
+			rsp_valid <= read_pipe[READ_RESPONSE_TAP];
 		end
 	end
 
@@ -368,8 +407,9 @@ module vfb_sdram_core #(
 
 	always_comb begin
 		req_ready = req_valid &&
-			((state == ST_READ && !req_write) ||
-			 (state == ST_WRITE0 && req_write));
+		            ((state == ST_READ && !req_write) || (state == ST_WRITE0 && req_write));
 	end
 
 endmodule
+
+`default_nettype wire

@@ -13,7 +13,7 @@
 
 	<setname>bwidow</setname>
 	<parent>bwidow</parent>
-	<mameversion>0218</mameversion>
+	<mameversion>0228</mameversion>
 	<rbf>blackwidow</rbf>
 	<about></about>
 
@@ -21,24 +21,24 @@
 	<rotation>horizontal</rotation>
 	<flip></flip>
 
-	<players>1</players>
+	<players>2 (alternating)</players>
 	<joystick>8-way</joystick>
 	<special_controls>twin stick</special_controls>
 	<num_buttons>4</num_buttons>
-	<buttons default="A,Y,X,B,Start,Select,R,L" names="Fire Right,Fire Left,Fire Up,Fire Down,Start 1P,Start 2P,Coin,Pause,Aux Coin"></buttons>
+	<buttons default="A,Y,X,B,Start,Select,R,L" names="Fire Right,Fire Left,Fire Up,Fire Down,Start 1P,Start 2P,Coin,Pause,Aux Coin,Coin Right"></buttons>
 
 	<switches default="00,11,00">
 		<dip bits="0,1" ids="1 Coin 1 Credit,2 Coins 1 Credit,Free Play,1 Coin 2 Credits" name="Coinage"></dip>
 		<dip bits="2,3" ids="1,4,5,6" name="Coin Right"></dip>
 		<dip bits="4" ids="1,2" name="Coin Left"></dip>
-		<dip bits="5,7" ids="None,1 each 2,1 each 4,2 each 4,1 each 5,1 each 3,None,None" name="Bonus Coins"></dip>
+		<dip bits="5,7" ids="None (0),1 each 2,1 each 4,2 each 4,1 each 5,1 each 3,None (6),None (7)" name="Bonus Coins"></dip>
 		<dip bits="8,9" ids="Lev 13,Lev 21,Lev 37,Lev 53" name="Max Start"></dip>
 		<dip bits="10,11" ids="3,4,5,6" name="Lives"></dip>
 		<dip bits="12,13" ids="Easy,Medium,Hard,Demo" name="Difficulty"></dip>
 		<dip bits="14,15" ids="20000,30000,40000,None" name="Bonus Life"></dip>
 		<dip bits="16" ids="Off,On" name="Service"></dip>
 		<dip bits="17" ids="Off,On" name="Diagnostic Step"></dip>
-		<dip bits="18,20" ids="1 VDDIS,2 HALT,3 Long Vector,4 Jump+Long,5 Short Vector,6 JSRL/RTSL,Blank 6,Blank 7" name="Vector Test"></dip>
+		<dip bits="18,20" ids="1 WDDIS,2 HALT,3 Long Vector,4 Jump+Long,5 Short Vector,6 JSRL/RTSL,Blank 6,Blank 7" name="Vector Test"></dip>
 		</switches>
 
 	<rom index="1">
@@ -58,23 +58,10 @@
 		<part crc="0dd52987" name="136017-110.r7"></part>
 		<part crc="5903af03" name="136002-125.n4"></part>
 		</rom>
-	<rom index="2"></rom>
-	<rom index="3" md5="none">
-		<part>
-		00 FF FF FF 00 FF 00 02 00 02 00 01 00 FF 02 20
-		F0 FF FF FF FF FF FF FF
-		FF FF FF FF FF FF FF FF
-		FF FF FF FF FF FF FF FF
-		FF FF FF FF FF FF FF FF
-		00 00 03 02 00 24 20 DB
-		00 00 03 26 00 76 1B 11
-		</part>
-	</rom>
-	<rom index="4"></rom>
 
-	<nvram index="4" size="154"></nvram>
+	<nvram index="4" size="64"></nvram>
 
 	<remark></remark>
 
-	<mratimestamp>20210430005030</mratimestamp>
+	<mratimestamp>20261231000000</mratimestamp>
 </misterromdescription>

@@ -36,18 +36,6 @@ end ram2k;
 architecture Behavioral of ram2k is
 	signal we:		STD_LOGIC;
 begin
--- Xilinx block RAM
---	myram: RAMB16_S9 port map (
---		WE => we,
---		EN => ena,
---		CLK => clk,
---		ADDR => addr,
---		DI => data_in,
---		DO => data_out,
---		DIP => "0"
---	);
-
--- Altera RAM
 myram: entity work.ram_2k port map(
 	wren		=> we,
 	clken		=> ena,

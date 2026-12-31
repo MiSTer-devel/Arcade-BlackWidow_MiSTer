@@ -1,40 +1,44 @@
 // ============================================================================
 // Delayed-primary, bloom, and broad-halo video pipeline.
-// written 2026 by Videodr0me
+// Copyright (C) 2026 Videodr0me
+// SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Sparse raw pixels are delayed vertically in external SDRAM and horizontally
-// in a short MLAB shift register. The local bloom filter produces the
-// primary+bloom composite. In parallel, the undelayed raw primary stream feeds
-// the broad halo generator. Both paths meet only at the final saturating mix.
+// External SDRAM delays the primary vertically. A local delay aligns its horizontal position.
+// The delayed primary and local bloom combine with the broad halo in saturated 10-bit RGB.
+// Limit to 8 bits after combining light. The Atari DAC has already applied white spill.
 // ============================================================================
 
+`default_nettype none
+
 module vfb_halo_pipeline #(
-	parameter integer MAX_WIDTH = 1472,
-	parameter integer SDR_DELAY_LINES = 71,
-	parameter integer SDR_FIFO_DEPTH = 256,
-	parameter integer PRIMARY_H_DELAY = 42,
-	parameter integer PRIMARY_DATA_ADVANCE = 0
+	parameter integer MAX_WIDTH       = vfb_layout_pkg::VFB_MAX_ACTIVE_WIDTH,
+	parameter integer SDR_FIFO_DEPTH  = 512, // Write FIFO depth in pairs of 16-bit words
+	parameter integer PRIMARY_H_DELAY = vfb_layout_pkg::VFB_PRIMARY_H_DELAY
 ) (
-	input  logic        clk_sys,
-	input  logic        reset,
-	input  logic        ce_pix,
+	input  wire         clk_sys,
+	input  wire         reset,
+	input  wire         ce_pix,
 
-	input  logic [2:0]  osd_bloom_width,
-	input  logic [9:0]  bloom_curve_gain,
-	input  logic [7:0]  halo_filter,
-	input  logic [1:0]  halo_spread_mode,
-	input  logic [11:0] active_height,
-	input  logic        color_space_amp709,
-	input  logic [2:0]  color_channels,
-	input  logic        slot_mask_enable,
+	input  wire  [2:0]  osd_bloom_width,
+	input wire [23:0] live_rgb,
+	input  wire  [1:0]  bloom_exp,
+	input  wire  [9:0]  bloom_curve_gain,
+	input  wire  [9:0]  halo_curve_gain,
+	input  wire  [5:0]  halo_filter,
+	input  wire  [1:0]  halo_spread_mode,
+	input  wire  [2:0]  halo_knee_mode,
+	input  wire         halo_grid_8,
+	input  wire  [11:0] active_height,
+	input  wire         color_space_amp709,
+	input  wire  [2:0]  presentation_color,
+	input  wire  [1:0]  slot_mask_mode,
+	input  wire         slot_mask_rows,
 
-	input  logic [7:0]  VGA_R_IN,
-	input  logic [7:0]  VGA_G_IN,
-	input  logic [7:0]  VGA_B_IN,
-	input  logic        VGA_HS_IN,
-	input  logic        VGA_VS_IN,
-	input  logic        VGA_HBLANK_IN,
-	input  logic        VGA_VBLANK_IN,
+	input  wire  [15:0] CANONICAL_IN,
+	input  wire         VGA_HS_IN,
+	input  wire         VGA_VS_IN,
+	input  wire         VGA_HBLANK_IN,
+	input  wire         VGA_VBLANK_IN,
 
 	output logic [7:0]  VGA_R_OUT,
 	output logic [7:0]  VGA_G_OUT,
@@ -44,7 +48,7 @@ module vfb_halo_pipeline #(
 	output logic        VGA_HBLANK_OUT,
 	output logic        VGA_VBLANK_OUT,
 
-	input  logic [15:0] sdram_data_in,
+	input  wire  [15:0] sdram_data_in,
 	output logic [15:0] sdram_data_out,
 	output logic        sdram_data_oe,
 	output logic        sdram_cke,
@@ -61,37 +65,74 @@ module vfb_halo_pipeline #(
 	output logic        sdram_init_done
 );
 
-	logic [7:0] delayed_r;
-	logic [7:0] delayed_g;
-	logic [7:0] delayed_b;
-	logic delayed_hs;
-	logic delayed_vs;
-	logic delayed_hblank;
-	logic delayed_vblank;
+	logic [2:0] osd_bloom_width_q        =   3'd0;
+	logic [1:0] bloom_exp_q              =   2'd0;
+	logic [9:0] bloom_curve_gain_q       = 10'd64;
+	logic [9:0] halo_curve_gain_q        = 10'd64;
+	logic [5:0] halo_filter_q            =   6'd0;
+	logic [1:0] halo_spread_mode_q       =   2'd0;
+	logic [2:0] halo_knee_mode_q         = vfb_control_pkg::KNEE_16;
+	logic       halo_grid_8_q            = 1'b0;
+	wire        half_v_240p_next         = active_height < 12'd400;
+	logic       half_v_240p_q            = 1'b0;
+	logic       color_space_amp709_q = 1'b0;
+	logic [2:0] presentation_color_q     = 3'd0;
+	logic [1:0] slot_mask_mode_q         = 2'd0;
+	logic       slot_mask_rows_q         = 1'b0;
 
-	// Local reset register for the SDRAM delay subtree.
+	always_ff @(posedge clk_sys) begin
+		osd_bloom_width_q        <= osd_bloom_width;
+		bloom_exp_q              <= bloom_exp;
+		bloom_curve_gain_q       <= bloom_curve_gain;
+		halo_curve_gain_q        <= halo_curve_gain;
+		halo_filter_q            <= halo_filter;
+		halo_spread_mode_q       <= halo_spread_mode;
+		halo_knee_mode_q         <= halo_knee_mode;
+		halo_grid_8_q            <= halo_grid_8;
+		half_v_240p_q            <= half_v_240p_next;
+		color_space_amp709_q <= color_space_amp709;
+		presentation_color_q     <= presentation_color;
+		slot_mask_mode_q         <= slot_mask_mode;
+		slot_mask_rows_q         <= slot_mask_rows;
+	end
+
+	logic [15:0] delayed_canonical;
+	logic        delayed_hs;
+	logic        delayed_vs;
+	logic        delayed_hblank;
+	logic        delayed_vblank;
+	import vfb_layout_pkg::*;
+	// 2'd0 = 16 lines, 2'd1 = 8 lines, 2'd2 = 4 lines (240p halves vertical cell height).
+	wire [1:0]  halo_v_grid_q = half_v_240p_q ? (halo_grid_8_q ? GRID_V4 : GRID_V8)
+	                                          : (halo_grid_8_q ? GRID_V8 : GRID_V16);
+	wire [11:0] line_delay    = vfb_halo_delay_lines(halo_v_grid_q);
+	// Give the line-delay logic, SDRAM controller, and wide halo separate
+	// registered reset drivers. Discard coarse history when cell dimensions change.
 	(* preserve, dont_merge *) logic primary_line_delay_reset_q = 1'b1;
-	always_ff @(posedge clk_sys)
+	(* preserve, dont_merge *) logic primary_sdram_reset_q      = 1'b1;
+	(* preserve, dont_merge *) logic wide_halo_reset_q          = 1'b1;
+	always_ff @(posedge clk_sys) begin
 		primary_line_delay_reset_q <= reset;
+		primary_sdram_reset_q      <= reset;
+		wide_halo_reset_q          <= reset || (halo_grid_8_q != halo_grid_8) ||
+		                              (half_v_240p_q != half_v_240p_next);
+	end
 
 	vfb_sdram_delay #(
 		.SDRAM_MHZ(125),
-		.DELAY_LINES(SDR_DELAY_LINES),
 		.FIFO_DEPTH(SDR_FIFO_DEPTH)
 	) primary_line_delay (
 		.clk_sys(clk_sys),
 		.reset(primary_line_delay_reset_q),
+		.controller_reset(primary_sdram_reset_q),
 		.ce_pix(ce_pix),
-		.VGA_R_IN(VGA_R_IN),
-		.VGA_G_IN(VGA_G_IN),
-		.VGA_B_IN(VGA_B_IN),
+		.line_delay(line_delay),
+		.CANONICAL_IN(CANONICAL_IN),
 		.VGA_HS_IN(VGA_HS_IN),
 		.VGA_VS_IN(VGA_VS_IN),
 		.VGA_HBLANK_IN(VGA_HBLANK_IN),
 		.VGA_VBLANK_IN(VGA_VBLANK_IN),
-		.VGA_R_OUT(delayed_r),
-		.VGA_G_OUT(delayed_g),
-		.VGA_B_OUT(delayed_b),
+		.CANONICAL_OUT(delayed_canonical),
 		.VGA_HS_OUT(delayed_hs),
 		.VGA_VS_OUT(delayed_vs),
 		.VGA_HBLANK_OUT(delayed_hblank),
@@ -112,49 +153,53 @@ module vfb_halo_pipeline #(
 		.init_done(sdram_init_done)
 	);
 
-	(* ramstyle = "MLAB" *) logic [27:0] horizontal_delay
-		[0:PRIMARY_H_DELAY-1];
-	integer delay_i;
+	// Align primary pixels and video timing with the halo.
+	initial begin
+		if (PRIMARY_H_DELAY < 5)
+			$error("vfb_halo_pipeline invalid primary delay");
+	end
+
+	(* ramstyle = "MLAB" *) logic [19:0] horizontal_delay [0:PRIMARY_H_DELAY-1];
 	always_ff @(posedge clk_sys) begin
 		if (ce_pix) begin
-			horizontal_delay[0] <= {
-				delayed_hs, delayed_vs, delayed_hblank, delayed_vblank,
-				delayed_r, delayed_g, delayed_b
-			};
-			for (delay_i = 1; delay_i < PRIMARY_H_DELAY;
-			     delay_i = delay_i + 1)
-				horizontal_delay[delay_i] <= horizontal_delay[delay_i-1];
+			horizontal_delay[0] <= {delayed_hs, delayed_vs, delayed_hblank,
+			                        delayed_vblank, delayed_canonical};
+			for (int i = 1; i < PRIMARY_H_DELAY; i = i + 1)
+				horizontal_delay[i] <= horizontal_delay[i-1];
 		end
 	end
 
-	wire [27:0] filter_input = {
-		horizontal_delay[PRIMARY_H_DELAY-1][27:24],
-		horizontal_delay[
-			PRIMARY_H_DELAY-1-PRIMARY_DATA_ADVANCE
-		][23:0]
-	};
+	wire [19:0] filter_input = horizontal_delay[PRIMARY_H_DELAY-1];
 
-	logic [7:0] composite_r;
-	logic [7:0] composite_g;
-	logic [7:0] composite_b;
-	logic composite_hs;
-	logic composite_vs;
-	logic composite_hblank;
-	logic composite_vblank;
+	// Tap four enables early so the calibrated RGB and compact primary stay aligned.
+	wire [23:0] bloom_input;
+	vfb_atari_dac delayed_dac (
+		.clk_sys(clk_sys), .ce_pix(ce_pix),
+		.pixel(horizontal_delay[PRIMARY_H_DELAY-5][14:0]), .rgb(bloom_input)
+	);
+
+	logic [9:0] composite_r;
+	logic [9:0] composite_g;
+	logic [9:0] composite_b;
+	logic       composite_hs;
+	logic       composite_vs;
+	logic       composite_hblank;
+	logic       composite_vblank;
 
 	vfb_filter bloom_filter (
 		.clk_sys(clk_sys),
 		.ce_pix(ce_pix),
 		.reset(reset),
-		.osd_bloom_width(osd_bloom_width),
-		.bloom_curve_gain(bloom_curve_gain),
-		.VGA_R_IN(filter_input[23:16]),
-		.VGA_G_IN(filter_input[15:8]),
-		.VGA_B_IN(filter_input[7:0]),
-		.VGA_HS_IN(filter_input[27]),
-		.VGA_VS_IN(filter_input[26]),
-		.VGA_HBLANK_IN(filter_input[25]),
-		.VGA_VBLANK_IN(filter_input[24]),
+		.osd_bloom_width(osd_bloom_width_q),
+		.rgb_in(bloom_input),
+		.bloom_exp(bloom_exp_q),
+		.bloom_curve_gain(bloom_curve_gain_q),
+		.half_v(half_v_240p_q),
+		.CANONICAL_IN(filter_input[15:0]),
+		.VGA_HS_IN(filter_input[19]),
+		.VGA_VS_IN(filter_input[18]),
+		.VGA_HBLANK_IN(filter_input[17]),
+		.VGA_VBLANK_IN(filter_input[16]),
 		.VGA_R_OUT(composite_r),
 		.VGA_G_OUT(composite_g),
 		.VGA_B_OUT(composite_b),
@@ -164,25 +209,24 @@ module vfb_halo_pipeline #(
 		.VGA_VBLANK_OUT(composite_vblank)
 	);
 
-	logic [7:0] wide_halo_r;
-	logic [7:0] wide_halo_g;
-	logic [7:0] wide_halo_b;
-	logic wide_halo_valid;
+	logic [15:0] wide_halo_r;
+	logic [15:0] wide_halo_g;
+	logic [15:0] wide_halo_b;
+	logic        wide_halo_valid;
 
 	vfb_halo_wide #(
 		.MAX_WIDTH(MAX_WIDTH)
 	) wide_halo (
 		.clk_sys(clk_sys),
-		.reset(reset),
+		.reset(wide_halo_reset_q),
 		.ce_pix(ce_pix),
-		.bloom_curve_gain(bloom_curve_gain),
-		.halo_spread_mode(halo_spread_mode),
+		.halo_curve_gain(halo_curve_gain_q),
+		.halo_spread_mode(halo_spread_mode_q),
+		.halo_knee_mode(halo_knee_mode_q),
+		.halo_grid_8(halo_grid_8_q),
+		.halo_v_grid(halo_v_grid_q),
 		.active_height(active_height),
-		.VGA_R_IN(VGA_R_IN),
-		.VGA_G_IN(VGA_G_IN),
-		.VGA_B_IN(VGA_B_IN),
-		.VGA_HS_IN(VGA_HS_IN),
-		.VGA_VS_IN(VGA_VS_IN),
+		.rgb_in(live_rgb),
 		.VGA_HBLANK_IN(VGA_HBLANK_IN),
 		.VGA_VBLANK_IN(VGA_VBLANK_IN),
 		.HALO_R_OUT(wide_halo_r),
@@ -191,100 +235,67 @@ module vfb_halo_pipeline #(
 		.HALO_VALID_OUT(wide_halo_valid)
 	);
 
-	function automatic [7:0] halo_contribution(
-		input logic [7:0] channel,
-		input logic       valid,
-		input logic [7:0] strength
+	// Keep one fractional bit after multiplying the Q10.6 sample by gain/32.
+	// Round once when adding the halo to the primary image and bloom.
+	function automatic [11:0] scaled_halo_q1(
+		input logic [15:0] channel_q6,
+		input logic [5:0]  gain
 	);
-		logic [8:0] scaled;
-		logic [11:0] scaled_11_32;
-		logic [10:0] scaled_3_4;
+		logic [21:0] product;
 		begin
-			if (!valid)
-				halo_contribution = 8'd0;
-			else begin
-				case (strength)
-					8'd8: begin
-						// 0.25x
-						halo_contribution = {2'b00, channel[7:2]};
-					end
-					8'd11: begin
-						// 0.33x, represented as 11/32.
-						scaled_11_32 =
-							({4'd0, channel} << 3) +
-							({4'd0, channel} << 1) +
-							{4'd0, channel} + 12'd16;
-						halo_contribution = {1'b0, scaled_11_32[11:5]};
-					end
-					8'd16: begin
-						// 0.5x
-						halo_contribution = {1'b0, channel[7:1]};
-					end
-					8'd24: begin
-						// 0.75x, rounded.
-						scaled_3_4 =
-							({3'd0, channel} << 1) +
-							{3'd0, channel} + 11'd2;
-						halo_contribution = scaled_3_4[9:2];
-					end
-					8'd32: begin
-						// 1.0x
-						halo_contribution = channel;
-					end
-					8'd40: begin
-						// 1.25x, saturating.
-						scaled = {1'b0, channel} +
-							{3'b000, channel[7:2]};
-						halo_contribution =
-							scaled[8] ? 8'hff : scaled[7:0];
-					end
-					8'd48: begin
-						// 1.5x, saturating.
-						scaled = {1'b0, channel} +
-							{2'b00, channel[7:1]};
-						halo_contribution =
-							scaled[8] ? 8'hff : scaled[7:0];
-					end
-					default: begin
-						halo_contribution = 8'd0;
-					end
-				endcase
-			end
+			product        = channel_q6 * gain;
+			scaled_halo_q1 = product[21:10];
 		end
 	endfunction
 
-	logic [7:0] mix_composite_r;
-	logic [7:0] mix_composite_g;
-	logic [7:0] mix_composite_b;
-	logic [7:0] mix_halo_r;
-	logic [7:0] mix_halo_g;
-	logic [7:0] mix_halo_b;
-	logic mix_hs;
-	logic mix_vs;
-	logic mix_hblank;
-	logic mix_vblank;
-	logic [7:0] present_r;
-	logic [7:0] present_g;
-	logic [7:0] present_b;
-	logic present_hs;
-	logic present_vs;
-	logic present_hblank;
-	logic present_vblank;
+	function automatic [9:0] add_halo_10(
+		input logic [9:0]  primary,
+		input logic [11:0] halo_q1
+	);
+		logic [12:0] sum;
+		begin
+			sum         = {2'b00, primary, 1'b1} + {1'b0, halo_q1};
+			add_halo_10 = (|sum[12:11]) ? 10'd1023 : sum[10:1];
+		end
+	endfunction
+
+	logic [9:0]  mix_composite_r;
+	logic [9:0]  mix_composite_g;
+	logic [9:0]  mix_composite_b;
+	logic [11:0] mix_halo_r_q1;
+	logic [11:0] mix_halo_g_q1;
+	logic [11:0] mix_halo_b_q1;
+	logic        mix_hs;
+	logic        mix_vs;
+	logic        mix_hblank;
+	logic        mix_vblank;
+	logic [9:0]  mixed_r;
+	logic [9:0]  mixed_g;
+	logic [9:0]  mixed_b;
+	logic        mixed_hs;
+	logic        mixed_vs;
+	logic        mixed_hblank;
+	logic        mixed_vblank;
+
+	function automatic logic [7:0] clamp_channel(input logic [9:0] value);
+		clamp_channel = |value[9:8] ? 8'hff : value[7:0];
+	endfunction
 
 	vfb_final_present final_present (
 		.clk_sys(clk_sys),
 		.reset(reset),
 		.ce_pix(ce_pix),
-		.color_space_amp709(color_space_amp709),
-		.color_channels(color_channels),
-		.slot_mask_enable(slot_mask_enable),
-		.VGA_R_IN(present_r),
-		.VGA_G_IN(present_g),
-		.VGA_B_IN(present_b),
-		.VGA_HS_IN(present_hs),
-		.VGA_VS_IN(present_vs),
-		.VGA_HBLANK_IN(present_hblank),
-		.VGA_VBLANK_IN(present_vblank),
+		.color_space_amp709(color_space_amp709_q),
+		.presentation_color(presentation_color_q),
+		.slot_mask_mode(slot_mask_mode_q),
+		.slot_mask_rows(slot_mask_rows_q),
+		.VGA_R_IN(clamp_channel(mixed_r)),
+		.VGA_G_IN(clamp_channel(mixed_g)),
+		.VGA_B_IN(clamp_channel(mixed_b)),
+		.VGA_HS_IN(mixed_hs),
+		.VGA_VS_IN(mixed_vs),
+		.VGA_HBLANK_IN(mixed_hblank),
+		.VGA_VBLANK_IN(mixed_vblank),
 		.VGA_R_OUT(VGA_R_OUT),
 		.VGA_G_OUT(VGA_G_OUT),
 		.VGA_B_OUT(VGA_B_OUT),
@@ -296,60 +307,53 @@ module vfb_halo_pipeline #(
 
 	always_ff @(posedge clk_sys) begin
 		if (reset) begin
-			mix_composite_r <= 8'd0;
-			mix_composite_g <= 8'd0;
-			mix_composite_b <= 8'd0;
-			mix_halo_r <= 8'd0;
-			mix_halo_g <= 8'd0;
-			mix_halo_b <= 8'd0;
-			mix_hs <= 1'b1;
-			mix_vs <= 1'b1;
-			mix_hblank <= 1'b1;
-			mix_vblank <= 1'b1;
-			present_r <= 8'd0;
-			present_g <= 8'd0;
-			present_b <= 8'd0;
-			present_hs <= 1'b1;
-			present_vs <= 1'b1;
-			present_hblank <= 1'b1;
-			present_vblank <= 1'b1;
+			mix_composite_r  <= 10'd0;
+			mix_composite_g  <= 10'd0;
+			mix_composite_b  <= 10'd0;
+			mix_halo_r_q1    <= 12'd0;
+			mix_halo_g_q1    <= 12'd0;
+			mix_halo_b_q1    <= 12'd0;
+			mix_hs           <=  1'b1;
+			mix_vs           <=  1'b1;
+			mix_hblank       <=  1'b1;
+			mix_vblank       <=  1'b1;
+			mixed_r      <= 10'd0;
+			mixed_g      <= 10'd0;
+			mixed_b      <= 10'd0;
+			mixed_hs     <=  1'b1;
+			mixed_vs     <=  1'b1;
+			mixed_hblank <=  1'b1;
+			mixed_vblank <=  1'b1;
 		end else if (ce_pix) begin
-			logic [8:0] mixed_r;
-			logic [8:0] mixed_g;
-			logic [8:0] mixed_b;
-
-			mixed_r = {1'b0, mix_composite_r} + {1'b0, mix_halo_r};
-			mixed_g = {1'b0, mix_composite_g} + {1'b0, mix_halo_g};
-			mixed_b = {1'b0, mix_composite_b} + {1'b0, mix_halo_b};
+			logic [5:0] halo_gain;
 
 			if (mix_hblank || mix_vblank) begin
-				present_r <= 8'd0;
-				present_g <= 8'd0;
-				present_b <= 8'd0;
+				mixed_r <= 10'd0;
+				mixed_g <= 10'd0;
+				mixed_b <= 10'd0;
 			end else begin
-				present_r <= mixed_r[8] ? 8'hff : mixed_r[7:0];
-				present_g <= mixed_g[8] ? 8'hff : mixed_g[7:0];
-				present_b <= mixed_b[8] ? 8'hff : mixed_b[7:0];
+				mixed_r <= add_halo_10(mix_composite_r, mix_halo_r_q1);
+				mixed_g <= add_halo_10(mix_composite_g, mix_halo_g_q1);
+				mixed_b <= add_halo_10(mix_composite_b, mix_halo_b_q1);
 			end
-			present_hs <= mix_hs;
-			present_vs <= mix_vs;
-			present_hblank <= mix_hblank;
-			present_vblank <= mix_vblank;
+			mixed_hs     <= mix_hs;
+			mixed_vs     <= mix_vs;
+			mixed_hblank <= mix_hblank;
+			mixed_vblank <= mix_vblank;
 
+			halo_gain = wide_halo_valid ? halo_filter_q : 6'd0;
 			mix_composite_r <= composite_r;
 			mix_composite_g <= composite_g;
 			mix_composite_b <= composite_b;
-			mix_halo_r <= halo_contribution(
-				wide_halo_r, wide_halo_valid, halo_filter);
-			mix_halo_g <= halo_contribution(
-				wide_halo_g, wide_halo_valid, halo_filter);
-			mix_halo_b <= halo_contribution(
-				wide_halo_b, wide_halo_valid, halo_filter);
-			mix_hs <= composite_hs;
-			mix_vs <= composite_vs;
-			mix_hblank <= composite_hblank;
-			mix_vblank <= composite_vblank;
+			mix_halo_r_q1   <= scaled_halo_q1(wide_halo_r, halo_gain);
+			mix_halo_g_q1   <= scaled_halo_q1(wide_halo_g, halo_gain);
+			mix_halo_b_q1   <= scaled_halo_q1(wide_halo_b, halo_gain);
+			mix_hs          <= composite_hs;
+			mix_vs          <= composite_vs;
+			mix_hblank      <= composite_hblank;
+			mix_vblank      <= composite_vblank;
 		end
 	end
 
 endmodule
+`default_nettype wire
